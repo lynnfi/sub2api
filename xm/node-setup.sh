@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # 把用官方 compose 部署在 /opt/sub2api 的节点切换到 lynnfi/sub2api 发布版。在节点上以 root 运行：
 #   ssh root@<ip> 'bash -s' < xm/node-setup.sh
-#   ssh root@<ip> 'TAG=v0.2.26-xm.1 PASSTHROUGH=false bash -s' < xm/node-setup.sh
+#   ssh root@<ip> 'TAG=v0.2.26-xm.3 DEDUCT=true bash -s' < xm/node-setup.sh
 #
 # 做的事：
 #   1. 从 GitHub Release 下载二进制，校验 sha256，放到 /opt/sub2api/bin/sub2api
 #   2. 写 docker-compose.override.yml：容器改跑 /app/bin/sub2api（宿主机目录挂载，
 #      后台"在线更新"替换的二进制在容器重建后仍然保留，不会退回镜像里的旧版本），
-#      并设置 UPDATE_GITHUB_REPO 和透传开关
+#      并设置 UPDATE_GITHUB_REPO、usage 扣减开关（DEDUCT）和透传开关（PASSTHROUGH）
 #   3. docker compose up -d，等健康检查通过
 # 官方 compose 文件不动；之后升级在后台点"在线更新"即可。
 set -euo pipefail
@@ -15,7 +15,8 @@ set -euo pipefail
 DIR="${DIR:-/opt/sub2api}"
 REPO="${REPO:-lynnfi/sub2api}"
 TAG="${TAG:-}"
-PASSTHROUGH="${PASSTHROUGH:-true}"
+DEDUCT="${DEDUCT:-false}"
+PASSTHROUGH="${PASSTHROUGH:-false}"
 OVERRIDE="$DIR/docker-compose.override.yml"
 MARKER="# managed-by: xm/node-setup.sh"
 
@@ -27,7 +28,7 @@ if [ -f "$OVERRIDE" ] && ! grep -qF "$MARKER" "$OVERRIDE"; then
 	log "$OVERRIDE 已存在且不是本脚本生成的，请手动合并以下内容后重跑（或先移走它）："
 	log "  services.sub2api.command: [\"/app/bin/sub2api\"]"
 	log "  services.sub2api.volumes: [\"./bin:/app/bin\"]"
-	log "  services.sub2api.environment: UPDATE_GITHUB_REPO=$REPO, GATEWAY_CLAUDE_OAUTH_TRANSPARENT_PASSTHROUGH=$PASSTHROUGH"
+	log "  services.sub2api.environment: UPDATE_GITHUB_REPO=$REPO, GATEWAY_CLAUDE_OAUTH_USAGE_DEDUCT_INJECTION=$DEDUCT, GATEWAY_CLAUDE_OAUTH_TRANSPARENT_PASSTHROUGH=$PASSTHROUGH"
 	exit 1
 fi
 
@@ -76,6 +77,7 @@ services:
       - ./bin:/app/bin
     environment:
       - UPDATE_GITHUB_REPO=$REPO
+      - GATEWAY_CLAUDE_OAUTH_USAGE_DEDUCT_INJECTION=$DEDUCT
       - GATEWAY_CLAUDE_OAUTH_TRANSPARENT_PASSTHROUGH=$PASSTHROUGH
 EOF
 

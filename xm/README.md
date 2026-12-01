@@ -6,7 +6,8 @@
 
 | 提交 | 说明 |
 |---|---|
-| `feat(gateway): add gateway.claude_oauth_transparent_passthrough switch` | 开关 `GATEWAY_CLAUDE_OAUTH_TRANSPARENT_PASSTHROUGH`（默认 false）。Claude OAuth 账号 + 非 Claude Code 客户端时请求体原样转发（不注入系统提示词/计费块、metadata.user_id、默认字段、工具改名、cache 断点），请求头伪装不变 |
+| `feat(gateway): add gateway.claude_oauth_transparent_passthrough switch` | **OAuth 账号上不建议打开**：2026-12-01 在 188 实测被 Anthropic 以无重置头的 429 拒绝（当时请求头配置可能也有问题）。开关 `GATEWAY_CLAUDE_OAUTH_TRANSPARENT_PASSTHROUGH`（默认 false）。Claude OAuth 账号 + 非 Claude Code 客户端时请求体原样转发（不注入系统提示词/计费块、metadata.user_id、默认字段、工具改名、cache 断点），请求头伪装不变 |
+| `feat(gateway): deduct injected tokens from client-visible usage` | 开关 `GATEWAY_CLAUDE_OAUTH_USAGE_DEDUCT_INJECTION`（默认 false）。OAuth 伪装照常注入、发给 Anthropic 的内容不变；返回给客户端的 usage 扣掉注入量（上游 count_tokens 对伪装/原始两个最小请求体做差，按内容哈希缓存 6h），客户端没带 cache_control 时把网关断点产生的 cache 用量并回 input_tokens。内部计费记录仍按上游真实值。透传开关打开时不生效 |
 | `feat(update): follow UPDATE_GITHUB_REPO releases with -xm.N revisions` | 后台在线更新从 `UPDATE_GITHUB_REPO` 拉 release；版本比较识别 `-xm.N` 修订号 |
 | `ci: xm-release` | `.github/workflows/xm-release.yml` + `xm/` 下的脚本 |
 
@@ -34,10 +35,10 @@
 ## 节点
 
 ```bash
-ssh root@<ip> 'bash -s' < xm/node-setup.sh                    # 装最新发布版，透传开关打开
-ssh root@<ip> 'TAG=v0.2.26-xm.1 PASSTHROUGH=false bash -s' < xm/node-setup.sh
+ssh root@<ip> 'bash -s' < xm/node-setup.sh                    # 装最新发布版，两个开关都关
+ssh root@<ip> 'DEDUCT=true bash -s' < xm/node-setup.sh        # 打开 usage 扣减
 ```
 
 脚本把二进制放到 `/opt/sub2api/bin`（挂载进容器），写 `docker-compose.override.yml`，官方 compose 文件不动。之后在后台点"在线更新"就会升级到本仓库的最新 release；二进制在宿主机上，容器重建也不会退回旧版本。回退官方版：删除 override 文件后 `docker compose up -d`。
 
-开启透传时，后台还应关闭会改请求体的功能：请求整流器、Anthropic cache TTL 1h 注入、客户端 dateline 归一化、messages cache_control 改写。
+开关是环境变量，改 override 后要 `docker compose up -d sub2api`（restart 不会重新读环境变量）。开启透传时，后台还应关闭会改请求体的功能：请求整流器、Anthropic cache TTL 1h 注入、客户端 dateline 归一化、messages cache_control 改写。
