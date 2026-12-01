@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 	"unicode/utf16"
 
@@ -27,8 +28,10 @@ import (
 //
 // 注入量 = count_tokens(伪装后的最小请求体) - count_tokens(客户端原始最小请求体)。
 // 两个最小请求体只保留会被改写的部分（system / tools / tool_choice / 挪进来的
-// 指令消息对）加同一条首句；首句保留客户端首条 user 文本的前缀，保证计费头里按
-// 首句计算的指纹与真实请求一致。结果按内容哈希缓存。
+// 指令消息对）加同一条首句，结果按内容哈希缓存。
+// x-anthropic-billing-header 块不算进 messages 的 input_tokens（count_tokens 却会
+// 把它当文本计数，sonnet-4-6 约 30、opus-5-5 约 38 token；2026-12-01 在 188 实测），
+// 所以伪装侧的最小请求体要去掉计费头块。
 
 const (
 	injectedUsageDeductionKey   = "claude_oauth_injected_usage_deduction"
@@ -176,10 +179,32 @@ func buildInjectedUsageCountBodies(clientBody, upstreamBody []byte, model string
 	if upMin, err = minimalCountBody(upstreamBody, model, buildJSONArrayRaw(up)); err != nil {
 		return nil, nil, err
 	}
+	if upMin, err = stripBillingHeaderSystemBlocks(upMin); err != nil {
+		return nil, nil, err
+	}
 	if clMin, err = minimalCountBody(clientBody, model, buildJSONArrayRaw([][]byte{probeMsg})); err != nil {
 		return nil, nil, err
 	}
 	return upMin, clMin, nil
+}
+
+// stripBillingHeaderSystemBlocks 去掉 system 数组里的 x-anthropic-billing-header 文本块。
+func stripBillingHeaderSystemBlocks(body []byte) ([]byte, error) {
+	sys := gjson.GetBytes(body, "system")
+	if !sys.IsArray() {
+		return body, nil
+	}
+	kept := make([][]byte, 0, len(sys.Array()))
+	for _, b := range sys.Array() {
+		if strings.HasPrefix(b.Get("text").String(), "x-anthropic-billing-header") {
+			continue
+		}
+		kept = append(kept, []byte(b.Raw))
+	}
+	if len(kept) == 0 {
+		return sjson.DeleteBytes(body, "system")
+	}
+	return sjson.SetRawBytes(body, "system", buildJSONArrayRaw(kept))
 }
 
 func minimalCountBody(src []byte, model string, messages []byte) ([]byte, error) {

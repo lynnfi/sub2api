@@ -58,14 +58,15 @@ func (u *usageDeductUpstream) DoWithTLS(req *http.Request, _ string, _ int64, _ 
 			`"content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":` + u.usage + `}`))}, nil
 }
 
-// expectedDelta 按 count_tokens 请求体区分伪装体（带计费头）与客户端体，返回两者之差。
+// expectedDelta 按 count_tokens 请求体区分伪装体（带 Claude Code 身份块）与客户端体，返回两者之差。
 func (u *usageDeductUpstream) expectedDelta(t *testing.T) int {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	require.Len(t, u.countBodies, 2)
 	up, cl := -1, -1
 	for _, b := range u.countBodies {
-		if bytes.Contains(b, []byte("x-anthropic-billing-header")) {
+		require.NotContains(t, string(b), "x-anthropic-billing-header", "计费头不计入 messages input_tokens，算注入量时要去掉")
+		if bytes.Contains(b, []byte("You are Claude Code")) {
 			up = len(b)
 		} else {
 			cl = len(b)
@@ -160,7 +161,7 @@ func TestUsageDeductInjection_StreamFoldsProxyCacheIntoInput(t *testing.T) {
 	require.Equal(t, 10000, result.Usage.CacheReadInputTokens)
 }
 
-func TestBuildInjectedUsageCountBodies_KeepsBillingFingerprint(t *testing.T) {
+func TestBuildInjectedUsageCountBodies(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		client string
@@ -175,9 +176,9 @@ func TestBuildInjectedUsageCountBodies_KeepsBillingFingerprint(t *testing.T) {
 			upMin, clMin, err := buildInjectedUsageCountBodies(client, up, "claude-sonnet-4-6")
 			require.NoError(t, err)
 
-			const ver = "2.1.329"
-			require.Equal(t, computeClaudeCodeFingerprint(up, ver), computeClaudeCodeFingerprint(upMin, ver))
-			require.JSONEq(t, gjson.GetBytes(up, "system").Raw, gjson.GetBytes(upMin, "system").Raw)
+			require.Contains(t, gjson.GetBytes(up, "system").Raw, "x-anthropic-billing-header")
+			require.NotContains(t, gjson.GetBytes(upMin, "system").Raw, "x-anthropic-billing-header")
+			require.Len(t, gjson.GetBytes(upMin, "system").Array(), len(gjson.GetBytes(up, "system").Array())-1)
 
 			upMsgs := gjson.GetBytes(upMin, "messages").Array()
 			clMsgs := gjson.GetBytes(clMin, "messages").Array()
