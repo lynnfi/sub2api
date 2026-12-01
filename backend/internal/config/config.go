@@ -1188,6 +1188,11 @@ type GatewayConfig struct {
 	// 工具重命名、cache 断点），请求体原样转发；请求头处理不变。默认关闭。
 	ClaudeOAuthTransparentPassthrough bool `mapstructure:"claude_oauth_transparent_passthrough"`
 
+	// ClaudeOAuthUsageDeductInjection: Claude OAuth 伪装路径照常注入，但在返回给客户端的
+	// usage 里扣掉注入带来的 input token（按上游 count_tokens 计算并缓存）。
+	// 内部计费记录不变。默认关闭。
+	ClaudeOAuthUsageDeductInjection bool `mapstructure:"claude_oauth_usage_deduct_injection"`
+
 	// 是否允许对部分 400 错误触发 failover（默认关闭以避免改变语义）
 	FailoverOn400 bool `mapstructure:"failover_on_400"`
 
@@ -2533,6 +2538,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.log_upstream_error_body_max_bytes", 2048)
 	viper.SetDefault("gateway.inject_beta_for_apikey", false)
 	viper.SetDefault("gateway.claude_oauth_transparent_passthrough", false)
+	viper.SetDefault("gateway.claude_oauth_usage_deduct_injection", false)
 	viper.SetDefault("gateway.failover_on_400", false)
 	viper.SetDefault("gateway.max_account_switches", 10)
 	viper.SetDefault("gateway.max_account_switches_gemini", 3)

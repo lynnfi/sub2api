@@ -1068,6 +1068,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		}
 
 		usagePatch := s.extractSSEUsagePatch(event)
+		eventChanged = applyInjectedUsageDeductionToSSEEvent(c, eventType, event) || eventChanged
 		if anthropicStreamEventIsTerminal(eventName, dataLine) {
 			sawTerminalEvent = true
 		}
@@ -1658,6 +1659,7 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	}
 
 	body = reverseToolNamesIfPresent(c, body)
+	body = applyInjectedUsageDeductionToBody(c, body)
 
 	// 写入响应
 	c.Data(resp.StatusCode, contentType, body)

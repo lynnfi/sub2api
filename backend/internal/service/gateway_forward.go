@@ -242,6 +242,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCode
+	clientBodyForUsage := s.captureClientBodyForInjectedUsage(account, shouldMimicClaudeCode, body)
 
 	if shouldMimicClaudeCode && !s.claudeOAuthTransparentPassthroughEnabled() {
 		// 与 Parrot 对齐：OAuth 账号无条件重写 system（即使客户端已发了 Claude Code
@@ -413,6 +414,8 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			logger.LegacyPrintf("service.gateway", "Account %d: rewrote thinking.type for %s (Anthropic-SDK default 'enabled' -> vendor-specific)", account.ID, reqModel)
 		}
 	}
+
+	s.startInjectedUsageDeduction(ctx, c, account, clientBodyForUsage, body, reqModel, token, tokenType, proxyURL, tlsProfile)
 
 	// 重试循环
 	var resp *http.Response
