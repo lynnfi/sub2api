@@ -1,0 +1,65 @@
+# 跟随官方发版：每天检查 Wei-Shaw/sub2api 的 latest release，
+# 把 xm 分支补丁 rebase 上去 → 测试 → 构建 → 发布 v<官方版本>-xm.<N>。
+# xm 分支有新提交时（手动触发或次日定时）也会发新的修订号。
+# 详见 xm/README.md。
+name: xm-release
+
+on:
+  schedule:
+    - cron: '17 1 * * *' # 每天 09:17（北京时间）
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: '官方 tag（留空 = 官方 latest release）'
+        required: false
+        default: ''
+      force:
+        description: 'xm 没变也发一个新修订号'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: xm-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: xm
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Enable pnpm
+        run: corepack enable && corepack prepare pnpm@9 --activate
+
+      - name: Prepare (rebase / test / build)
+        id: prep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UP_TAG: ${{ inputs.upstream_tag }}
+          FORCE: ${{ inputs.force }}
+          GOTOOLCHAIN: auto
+        run: bash xm/release.sh prepare
+
+      - name: Publish release
+        if: steps.prep.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.prep.outputs.version }}
+          XM_SHA: ${{ steps.prep.outputs.xm_sha }}
+        run: bash xm/release.sh publish
