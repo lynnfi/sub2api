@@ -1183,6 +1183,11 @@ type GatewayConfig struct {
 	// API-key 账号在客户端未提供 anthropic-beta 时，是否按需自动补齐（默认关闭以保持兼容）
 	InjectBetaForAPIKey bool `mapstructure:"inject_beta_for_apikey"`
 
+	// ClaudeOAuthTransparentPassthrough: Claude OAuth 账号 + 非 Claude Code 客户端时，
+	// 跳过请求体伪装（系统提示词/计费块注入、metadata.user_id、默认字段补齐、
+	// 工具重命名、cache 断点），请求体原样转发；请求头处理不变。默认关闭。
+	ClaudeOAuthTransparentPassthrough bool `mapstructure:"claude_oauth_transparent_passthrough"`
+
 	// 是否允许对部分 400 错误触发 failover（默认关闭以避免改变语义）
 	FailoverOn400 bool `mapstructure:"failover_on_400"`
 
@@ -2527,6 +2532,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.log_upstream_error_body", true)
 	viper.SetDefault("gateway.log_upstream_error_body_max_bytes", 2048)
 	viper.SetDefault("gateway.inject_beta_for_apikey", false)
+	viper.SetDefault("gateway.claude_oauth_transparent_passthrough", false)
 	viper.SetDefault("gateway.failover_on_400", false)
 	viper.SetDefault("gateway.max_account_switches", 10)
 	viper.SetDefault("gateway.max_account_switches_gemini", 3)
