@@ -42,7 +42,8 @@ if [ -n "$TAG" ]; then
 else
 	api="https://api.github.com/repos/$REPO/releases/latest"
 fi
-tag=$(curl -fsSL --retry 5 "$api" | grep -m1 '"tag_name"' | cut -d'"' -f4)
+release_json=$(curl -fsSL --retry 5 "$api")
+tag=$(grep -o '"tag_name": *"[^"]*"' <<<"$release_json" | head -n1 | cut -d'"' -f4)
 [ -n "$tag" ] || { log "取不到 release：$api"; exit 1; }
 ver="${tag#v}"
 pkg="sub2api_${ver}_linux_${arch}.tar.gz"
