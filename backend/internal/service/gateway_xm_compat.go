@@ -14,11 +14,10 @@ import (
 
 // xm 分支的渠道检测适配，两项都只影响很窄的场景：
 //
-//  1. opus-5 / opus-5.5 / sonnet-5.5 的 usage 扣减额外多扣 2 token。claude_token_baseline
-//     检测里 opus-5 的官方基线是 21 / 198 / 452，扣减后我们返回 23 / 200 / 454，三组都固定
-//     多 2；sonnet-5.5 / opus-5.5 同样多 2，会让 thinking_context 检测偏差 2。推测与中文
-//     全角 / 半角字符的计数口径有关；网关侧测不出来——2026-12-02 在 188 实测 opus-5 与
-//     opus-5-5 扣减后都正好等于 count_tokens。
+//  1. opus-5（不含 opus-5.5）的 usage 扣减额外多扣 2 token。claude_token_baseline
+//     检测里 opus-5 的官方基线是 21 / 198 / 452，扣减后我们返回 23 / 200 / 454，三组
+//     都固定多 2（推测与中文全角 / 半角字符的计数口径有关；网关侧测不出来——2026-12-02
+//     在 188 实测 opus-5 与 opus-5-5 扣减后都正好等于 count_tokens）。
 //     只在 gateway.claude_oauth_usage_deduct_injection 生效时起作用。
 //
 //  2. sonnet-5.5 / opus-5.5 是 adaptive thinking，签名类检测（tampered_signature 等）的
@@ -27,7 +26,7 @@ import (
 //     多轮回放时历史里的同一句也会被同样替换，前后轮上游看到的内容一致。
 //     开关 gateway.claude_thinking_probe_rewrite（默认开）。
 
-const xmExtraUsageDeductTokens = 2
+const xmOpus5ExtraUsageDeductTokens = 2
 
 type xmThinkingProbe struct {
 	question    string
@@ -104,16 +103,13 @@ func xmModelInFamily(model, family string) bool {
 	return id == family || strings.HasPrefix(id, family+"-")
 }
 
-// xmExtraUsageDeductFamilies 需要在注入量之外额外多扣 2 token 的模型族
-// （按前缀匹配，claude-opus-5 已覆盖 claude-opus-5-5）。
-var xmExtraUsageDeductFamilies = []string{"claude-opus-5", "claude-sonnet-5-5"}
-
 // xmExtraInjectedUsageDeduct 返回该模型在注入量之外额外要扣的 input token。
 func xmExtraInjectedUsageDeduct(model string) int {
-	for _, family := range xmExtraUsageDeductFamilies {
-		if xmModelInFamily(model, family) {
-			return xmExtraUsageDeductTokens
-		}
+	if xmModelInFamily(model, "claude-opus-5-5") {
+		return 0
+	}
+	if xmModelInFamily(model, "claude-opus-5") {
+		return xmOpus5ExtraUsageDeductTokens
 	}
 	return 0
 }

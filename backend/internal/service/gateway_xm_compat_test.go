@@ -13,14 +13,10 @@ import (
 )
 
 func TestXmExtraInjectedUsageDeduct(t *testing.T) {
-	for _, m := range []string{
-		"claude-opus-5", "Claude-Opus-5", "claude-opus-5-20261101", "anthropic/claude-opus-5", "us.anthropic.claude-opus-5-v1",
-		"claude-opus-5-5", "claude-opus-5-5-high", "claude-opus-5.5",
-		"claude-sonnet-5-5", "claude-sonnet-5.5", "claude-sonnet-5-5-low",
-	} {
+	for _, m := range []string{"claude-opus-5", "Claude-Opus-5", "claude-opus-5-20261101", "anthropic/claude-opus-5", "us.anthropic.claude-opus-5-v1"} {
 		require.Equal(t, 2, xmExtraInjectedUsageDeduct(m), m)
 	}
-	for _, m := range []string{"claude-opus-4-5", "claude-opus-4-8", "claude-sonnet-4-6", "claude-sonnet-5", "claude-haiku-5-5", "claude-fable-5-2", ""} {
+	for _, m := range []string{"claude-opus-5-5", "claude-opus-5-5-high", "claude-opus-5.5", "claude-sonnet-5-5", "claude-opus-4-5", "claude-sonnet-4-6", ""} {
 		require.Equal(t, 0, xmExtraInjectedUsageDeduct(m), m)
 	}
 }
