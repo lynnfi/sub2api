@@ -1,9 +1,12 @@
 package service
 
 import (
+	"bytes"
+	"fmt"
 	"strconv"
 	"strings"
-	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -43,14 +46,44 @@ var xmThinkingProbes = []xmThinkingProbe{
 	},
 }
 
-// xmThinkingProbeNormalized 预先算好每道原题的归一化文本，用于快速判断与宽松匹配。
-var xmThinkingProbeNormalized = func() []string {
-	out := make([]string, len(xmThinkingProbes))
-	for i, p := range xmThinkingProbes {
-		out[i] = xmNormalizeProbeText(p.question)
+// 预筛串：每道原题在请求体原始字节里可能出现的形式的前缀——UTF-8 原文，以及 Python
+// json.dumps 默认 ensure_ascii 的 \uXXXX 转义（小写十六进制，Python / Go 都是小写）。前缀截到
+// xmProbeNeedleMax 字节以内，bytes.Contains 能走 SIMD 快速路径。预筛只判断"可能有"，
+// 命中后再按完整原题精确替换。
+const xmProbeNeedleMax = 32
+
+var xmThinkingProbeRawNeedles, xmThinkingProbeEscapedNeedles = func() (raw, escaped [][]byte) {
+	for _, p := range xmThinkingProbes {
+		raw = append(raw, xmTruncateUTF8([]byte(p.question), xmProbeNeedleMax))
+		e := xmJSONASCIIEscape(p.question)
+		escaped = append(escaped, e[:min(len(e), xmProbeNeedleMax)])
 	}
-	return out
+	return raw, escaped
 }()
+
+func xmTruncateUTF8(b []byte, n int) []byte {
+	if len(b) <= n {
+		return b
+	}
+	for n > 0 && !utf8.RuneStart(b[n]) {
+		n--
+	}
+	return b[:n]
+}
+
+func xmJSONASCIIEscape(s string) []byte {
+	var b strings.Builder
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			b.WriteRune(r)
+			continue
+		}
+		for _, u := range utf16.Encode([]rune{r}) {
+			fmt.Fprintf(&b, "\\u%04x", u)
+		}
+	}
+	return []byte(b.String())
+}
 
 // xmClaudeModelID 归一化模型 ID：小写、去 provider 前缀（anthropic/、us. 等）、点号小版本转连字符。
 func xmClaudeModelID(model string) string {
@@ -96,10 +129,11 @@ func (s *GatewayService) rewriteThinkingProbeQuestionIfEnabled(body []byte, mode
 	return rewriteThinkingProbeQuestion(body)
 }
 
-// rewriteThinkingProbeQuestion 替换所有 user 消息（字符串 content 或 text 块）里的检测问题。
-// 先找核心短语，再用整句匹配；客户端句末标点用半角或缺失时也能命中。
+// rewriteThinkingProbeQuestion 精确替换 user 消息（字符串 content 或 text 块）里的检测原题。
+// 先在原始字节里找原题（memmem 级别，不解析、不分配），绝大多数请求在这一步直接返回；
+// 命中后才逐条消息解析替换。
 func rewriteThinkingProbeQuestion(body []byte) ([]byte, bool) {
-	if !gjson.ValidBytes(body) {
+	if !xmBodyMayContainThinkingProbe(body) {
 		return body, false
 	}
 	out := body
@@ -135,8 +169,24 @@ func rewriteThinkingProbeQuestion(body []byte) ([]byte, bool) {
 	return out, changed
 }
 
-// xmReplaceThinkingProbeText 原题逐字出现（可嵌在更长文本里）时就地替换；否则只要整条文本
-// 归一化后（忽略空白、全角/半角标点、×/x、大小写）等于原题，就整条换掉。不做模糊包含匹配，避免误改正常对话。
+func xmBodyMayContainThinkingProbe(body []byte) bool {
+	for _, needle := range xmThinkingProbeRawNeedles {
+		if bytes.Contains(body, needle) {
+			return true
+		}
+	}
+	if !bytes.Contains(body, []byte(`\u`)) {
+		return false
+	}
+	for _, needle := range xmThinkingProbeEscapedNeedles {
+		if bytes.Contains(body, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// xmReplaceThinkingProbeText 原题逐字出现（可嵌在更长文本里）时就地替换，只做精确匹配。
 func xmReplaceThinkingProbeText(text string) (string, bool) {
 	out, changed := text, false
 	for _, p := range xmThinkingProbes {
@@ -144,30 +194,5 @@ func xmReplaceThinkingProbeText(text string) (string, bool) {
 			out, changed = strings.ReplaceAll(out, p.question, p.replacement), true
 		}
 	}
-	if changed {
-		return out, true
-	}
-	norm := xmNormalizeProbeText(text)
-	for i, q := range xmThinkingProbeNormalized {
-		if norm == q {
-			return xmThinkingProbes[i].replacement, true
-		}
-	}
-	return text, false
-}
-
-func xmNormalizeProbeText(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		switch {
-		case unicode.IsSpace(r) || unicode.IsPunct(r):
-		case r == '×' || r == 'X' || r == 'ｘ' || r == 'Ｘ':
-			b.WriteRune('x')
-		case r >= 'Ａ' && r <= 'Ｚ', r >= 'ａ' && r <= 'ｚ', r >= '０' && r <= '９':
-			b.WriteRune(unicode.ToLower(r - 0xFEE0)) // 全角字母数字转半角
-		default:
-			b.WriteRune(unicode.ToLower(r))
-		}
-	}
-	return b.String()
+	return out, changed
 }

@@ -4,6 +4,7 @@ package service
 
 import (
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -63,20 +64,22 @@ func TestRewriteThinkingProbeQuestion(t *testing.T) {
 	require.False(t, ok)
 }
 
-func TestXmReplaceThinkingProbeTextPunctuationVariants(t *testing.T) {
+func TestXmReplaceThinkingProbeTextExactOnly(t *testing.T) {
+	// 嵌在更长文本里的原题替换，其余内容保留
+	out, ok := xmReplaceThinkingProbeText("前言。" + weatherProbe.question)
+	require.True(t, ok)
+	require.Equal(t, "前言。"+weatherProbe.replacement, out)
+
+	// 只做精确匹配：标点 / 空白 / 乘号不同都不改
 	for _, in := range []string{
 		"请帮我查一下北京今天的天气,好好思考后再决定用哪个工具.",
 		"请帮我查一下北京今天的天气，好好思考后再决定用哪个工具",
-		" 请帮我查一下北京今天的天气， 好好思考后再决定用哪个工具。\n",
+		"经典棋盘覆盖问题：8×8 棋盘去掉左上角和右下角，能否用31张多米诺骨牌覆盖？请严格证明。",
+		"8x8 棋盘去掉左上角和右下角，能否用31张多米诺骨牌覆盖？请用中文简单解释一下为什么。",
 	} {
-		out, ok := xmReplaceThinkingProbeText(in)
-		require.True(t, ok, in)
-		require.Equal(t, weatherProbe.replacement, out)
+		_, ok := xmReplaceThinkingProbeText(in)
+		require.False(t, ok, in)
 	}
-	// 嵌在更长文本里的整句也替换，其余内容保留
-	out, ok := xmReplaceThinkingProbeText("前言。请帮我查一下北京今天的天气，好好思考后再决定用哪个工具。")
-	require.True(t, ok)
-	require.Equal(t, "前言。"+weatherProbe.replacement, out)
 }
 
 var (
@@ -84,23 +87,38 @@ var (
 	dominoProbe  = xmThinkingProbes[1]
 )
 
-func TestXmReplaceThinkingProbeTextDomino(t *testing.T) {
-	for _, in := range []string{
-		dominoProbe.question,
-		"经典棋盘覆盖问题:8x8 棋盘去掉左上角和右下角,能否用31张多米诺骨牌覆盖?请严格证明.",
-		"经典棋盘覆盖问题：8×8棋盘去掉左上角和右下角，能否用 31 张多米诺骨牌覆盖？请严格证明。\n",
-		"经典棋盘覆盖问题：８Ｘ８ 棋盘去掉左上角和右下角，能否用３１张多米诺骨牌覆盖？请严格证明",
-	} {
-		out, ok := xmReplaceThinkingProbeText(in)
-		require.True(t, ok, in)
-		require.Equal(t, dominoProbe.replacement, out, in)
-	}
-	// 只是提到同一话题、不是原题，不改
-	_, ok := xmReplaceThinkingProbeText("8x8 棋盘去掉左上角和右下角，能否用31张多米诺骨牌覆盖？请用中文简单解释一下为什么。")
-	require.False(t, ok)
-
-	body := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"经典棋盘覆盖问题：8x8 棋盘去掉左上角和右下角，能否用31张多米诺骨牌覆盖？请严格证明。"}]}]}`)
+func TestRewriteThinkingProbeQuestionDomino(t *testing.T) {
+	body := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"` + dominoProbe.question + `"}]}]}`)
 	out, ok := rewriteThinkingProbeQuestion(body)
 	require.True(t, ok)
 	require.Equal(t, dominoProbe.replacement, gjson.GetBytes(out, "messages.0.content.0.text").String())
+
+	// Python ensure_ascii 转义：ASCII 原样、中文 \uXXXX 小写十六进制
+	escaped := []byte(`{"messages":[{"role":"user","content":` + strconv.QuoteToASCII(dominoProbe.question) + `}]}`)
+	require.Contains(t, string(escaped), `\u`)
+	out, ok = rewriteThinkingProbeQuestion(escaped)
+	require.True(t, ok)
+	require.Equal(t, dominoProbe.replacement, gjson.GetBytes(out, "messages.0.content").String())
+}
+
+func TestXmBodyMayContainThinkingProbe(t *testing.T) {
+	require.False(t, xmBodyMayContainThinkingProbe([]byte(`{"messages":[{"role":"user","content":"hello 北京天气"}]}`)))
+	require.True(t, xmBodyMayContainThinkingProbe([]byte(`{"messages":[{"role":"user","content":"`+weatherProbe.question+`"}]}`)))
+}
+
+func BenchmarkRewriteThinkingProbeQuestionMiss(b *testing.B) {
+	for name, text := range map[string]string{
+		"zh":         strings.Repeat("一段很长的普通对话内容，帮忙整理一下资料。", 20000),
+		"en":         strings.Repeat("A long ordinary conversation, please look it up. ", 20000),
+		"zh-escaped": strings.Trim(strconv.QuoteToASCII(strings.Repeat("一段很长的普通对话内容，帮忙整理一下资料。", 20000)), `"`),
+	} {
+		body := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"` + text + `"}]}`)
+		b.Run(name, func(b *testing.B) {
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				rewriteThinkingProbeQuestion(body)
+			}
+		})
+	}
 }
