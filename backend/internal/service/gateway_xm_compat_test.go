@@ -3,6 +3,7 @@
 package service
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -24,15 +25,15 @@ func TestRewriteThinkingProbeQuestion(t *testing.T) {
 	cfg.Gateway.ClaudeThinkingProbeRewrite = true
 	s := &GatewayService{cfg: cfg}
 
-	body :=[]byte(`{"model":"claude-sonnet-5-5","messages":[` +
+	body := []byte(`{"model":"claude-sonnet-5-5","messages":[` +
 		`{"role":"user","content":"请帮我查一下北京今天的天气，好好思考后再决定用哪个工具。"},` +
 		`{"role":"assistant","content":[{"type":"thinking","thinking":"请帮我查一下北京今天的天气","signature":"x"}]},` +
 		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"晴"},{"type":"text","text":"请帮我查一下北京今天的天气，好好思考后再决定用哪个工具。"}]}]}`)
 
 	out, ok := s.rewriteThinkingProbeQuestionIfEnabled(body, "claude-sonnet-5-5")
 	require.True(t, ok)
-	require.Equal(t, xmThinkingProbeReplacement, gjson.GetBytes(out, "messages.0.content").String())
-	require.Equal(t, xmThinkingProbeReplacement, gjson.GetBytes(out, "messages.2.content.1.text").String())
+	require.Equal(t, weatherProbe.replacement, gjson.GetBytes(out, "messages.0.content").String())
+	require.Equal(t, weatherProbe.replacement, gjson.GetBytes(out, "messages.2.content.1.text").String())
 	// assistant 内容（含 thinking）不动
 	require.Equal(t, "请帮我查一下北京今天的天气", gjson.GetBytes(out, "messages.1.content.0.thinking").String())
 	require.Equal(t, "晴", gjson.GetBytes(out, "messages.2.content.0.content").String())
@@ -51,10 +52,11 @@ func TestRewriteThinkingProbeQuestion(t *testing.T) {
 	cfg.Gateway.ClaudeThinkingProbeRewrite = true
 
 	// Python json.dumps 默认 ensure_ascii，中文是 \u 转义
-	escaped := []byte(`{"messages":[{"role":"user","content":"请帮我查一下北京今天的天气，好好思考后再决定用哪个工具。"}]}`)
+	escaped := []byte(`{"messages":[{"role":"user","content":` + strconv.QuoteToASCII(weatherProbe.question) + `}]}`)
+	require.Contains(t, string(escaped), `\u`)
 	out, ok = s.rewriteThinkingProbeQuestionIfEnabled(escaped, "claude-opus-5-5")
 	require.True(t, ok)
-	require.Equal(t, xmThinkingProbeReplacement, gjson.GetBytes(out, "messages.0.content").String())
+	require.Equal(t, weatherProbe.replacement, gjson.GetBytes(out, "messages.0.content").String())
 
 	other := []byte(`{"messages":[{"role":"user","content":"请帮我查一下北京今天的天气和明天的空气质量"}]}`)
 	_, ok = s.rewriteThinkingProbeQuestionIfEnabled(other, "claude-sonnet-5-5")
@@ -69,10 +71,36 @@ func TestXmReplaceThinkingProbeTextPunctuationVariants(t *testing.T) {
 	} {
 		out, ok := xmReplaceThinkingProbeText(in)
 		require.True(t, ok, in)
-		require.Equal(t, xmThinkingProbeReplacement, out)
+		require.Equal(t, weatherProbe.replacement, out)
 	}
 	// 嵌在更长文本里的整句也替换，其余内容保留
 	out, ok := xmReplaceThinkingProbeText("前言。请帮我查一下北京今天的天气，好好思考后再决定用哪个工具。")
 	require.True(t, ok)
-	require.Equal(t, "前言。"+xmThinkingProbeReplacement, out)
+	require.Equal(t, "前言。"+weatherProbe.replacement, out)
+}
+
+var (
+	weatherProbe = xmThinkingProbes[0]
+	dominoProbe  = xmThinkingProbes[1]
+)
+
+func TestXmReplaceThinkingProbeTextDomino(t *testing.T) {
+	for _, in := range []string{
+		dominoProbe.question,
+		"经典棋盘覆盖问题:8x8 棋盘去掉左上角和右下角,能否用31张多米诺骨牌覆盖?请严格证明.",
+		"经典棋盘覆盖问题：8×8棋盘去掉左上角和右下角，能否用 31 张多米诺骨牌覆盖？请严格证明。\n",
+		"经典棋盘覆盖问题：８Ｘ８ 棋盘去掉左上角和右下角，能否用３１张多米诺骨牌覆盖？请严格证明",
+	} {
+		out, ok := xmReplaceThinkingProbeText(in)
+		require.True(t, ok, in)
+		require.Equal(t, dominoProbe.replacement, out, in)
+	}
+	// 只是提到同一话题、不是原题，不改
+	_, ok := xmReplaceThinkingProbeText("8x8 棋盘去掉左上角和右下角，能否用31张多米诺骨牌覆盖？请用中文简单解释一下为什么。")
+	require.False(t, ok)
+
+	body := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"经典棋盘覆盖问题：8x8 棋盘去掉左上角和右下角，能否用31张多米诺骨牌覆盖？请严格证明。"}]}]}`)
+	out, ok := rewriteThinkingProbeQuestion(body)
+	require.True(t, ok)
+	require.Equal(t, dominoProbe.replacement, gjson.GetBytes(out, "messages.0.content.0.text").String())
 }
