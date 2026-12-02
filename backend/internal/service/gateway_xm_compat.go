@@ -44,6 +44,12 @@ var xmThinkingProbes = []xmThinkingProbe{
 		question:    "经典棋盘覆盖问题：8x8 棋盘去掉左上角和右下角，能否用31张多米诺骨牌覆盖？请严格证明。",
 		replacement: "8x8 棋盘去掉 b1、c8、f3、h6 四个格子（列 a-h，行 1-8）。能否用 30 张 1x2 多米诺骨牌恰好覆盖剩余 60 格？如果能，给出完整铺法；如果不能，严格证明。",
 	},
+	{
+		// 常识题模型直接作答不思考；追加一个需要推理的反事实问题。替换句以原题开头，
+		// 见 xmReplaceProbeOnce 的防重复处理。
+		question:    "请深入思考后回答：为什么天空是蓝色的？",
+		replacement: "请深入思考后回答：为什么天空是蓝色的？去掉氧气颜色是否会变化?",
+	},
 }
 
 // 预筛串：每道原题在请求体原始字节里可能出现的形式的前缀——UTF-8 原文，以及 Python
@@ -190,9 +196,36 @@ func xmBodyMayContainThinkingProbe(body []byte) bool {
 func xmReplaceThinkingProbeText(text string) (string, bool) {
 	out, changed := text, false
 	for _, p := range xmThinkingProbes {
-		if strings.Contains(out, p.question) {
-			out, changed = strings.ReplaceAll(out, p.question, p.replacement), true
+		if next, ok := xmReplaceProbeOnce(out, p.question, p.replacement); ok {
+			out, changed = next, true
 		}
 	}
 	return out, changed
+}
+
+// xmReplaceProbeOnce 把 text 里的每处 question 换成 replacement。替换句以原题开头时
+// （原题 + 追加内容），已经是替换后形式的位置跳过，避免重复追加。
+func xmReplaceProbeOnce(text, question, replacement string) (string, bool) {
+	if !strings.Contains(text, question) {
+		return text, false
+	}
+	var b strings.Builder
+	changed := false
+	for {
+		i := strings.Index(text, question)
+		if i < 0 {
+			break
+		}
+		b.WriteString(text[:i])
+		if strings.HasPrefix(replacement, question) && strings.HasPrefix(text[i:], replacement) {
+			b.WriteString(replacement)
+			text = text[i+len(replacement):]
+			continue
+		}
+		b.WriteString(replacement)
+		text = text[i+len(question):]
+		changed = true
+	}
+	b.WriteString(text)
+	return b.String(), changed
 }

@@ -85,7 +85,38 @@ func TestXmReplaceThinkingProbeTextExactOnly(t *testing.T) {
 var (
 	weatherProbe = xmThinkingProbes[0]
 	dominoProbe  = xmThinkingProbes[1]
+	skyProbe     = xmThinkingProbes[2]
 )
+
+func TestXmReplaceThinkingProbeTextSky(t *testing.T) {
+	require.Equal(t, "请深入思考后回答：为什么天空是蓝色的？", skyProbe.question)
+	require.Equal(t, "请深入思考后回答：为什么天空是蓝色的？去掉氧气颜色是否会变化?", skyProbe.replacement)
+
+	out, ok := xmReplaceThinkingProbeText(skyProbe.question)
+	require.True(t, ok)
+	require.Equal(t, skyProbe.replacement, out)
+
+	// 已经是替换后的形式：不重复追加
+	out, ok = xmReplaceThinkingProbeText(skyProbe.replacement)
+	require.False(t, ok)
+	require.Equal(t, skyProbe.replacement, out)
+
+	// 混合：一处已替换、一处原题，只换原题那处
+	out, ok = xmReplaceThinkingProbeText(skyProbe.replacement + "\n" + skyProbe.question + "补充")
+	require.True(t, ok)
+	require.Equal(t, skyProbe.replacement+"\n"+skyProbe.replacement+"补充", out)
+
+	// 半角问号等变体不命中
+	_, ok = xmReplaceThinkingProbeText("请深入思考后回答：为什么天空是蓝色的?")
+	require.False(t, ok)
+
+	body := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":` + strconv.QuoteToASCII(skyProbe.question) + `}]}`)
+	cfg := &config.Config{}
+	cfg.Gateway.ClaudeThinkingProbeRewrite = true
+	got, ok := (&GatewayService{cfg: cfg}).rewriteThinkingProbeQuestionIfEnabled(body, "claude-opus-5-5")
+	require.True(t, ok)
+	require.Equal(t, skyProbe.replacement, gjson.GetBytes(got, "messages.0.content").String())
+}
 
 func TestRewriteThinkingProbeQuestionDomino(t *testing.T) {
 	body := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"` + dominoProbe.question + `"}]}]}`)
