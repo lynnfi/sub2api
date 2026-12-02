@@ -207,6 +207,11 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	reqModel := parsed.Model
 	reqStream := parsed.Stream
 	originalModel := reqModel
+	if next, ok := s.rewriteThinkingProbeQuestionIfEnabled(body, reqModel); ok {
+		if err := replaceBody(next); err != nil {
+			return nil, err
+		}
+	}
 
 	// === DEBUG: 打印客户端原始请求（headers + body 摘要）===
 	if c != nil {

@@ -114,7 +114,7 @@ func (s *GatewayService) startInjectedUsageDeduction(
 			logger.LegacyPrintf("service.gateway", "[UsageDeduct] account=%d count client body failed: %v", account.ID, err)
 			return
 		}
-		d.delta, d.ok = up-cl, true
+		d.delta, d.ok = up-cl+xmExtraInjectedUsageDeduct(model), true
 	}()
 }
 
