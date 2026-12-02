@@ -20,7 +20,7 @@ import (
 //     在 188 实测 opus-5 与 opus-5-5 扣减后都正好等于 count_tokens）。
 //     只在 gateway.claude_oauth_usage_deduct_injection 生效时起作用。
 //
-//  2. sonnet-5.5 / opus-5.5 是 adaptive thinking，签名类检测（tampered_signature 等）的
+//  2. sonnet / opus / fable 全系列（最初只针对 adaptive thinking 的 sonnet-5.5 / opus-5.5），签名类检测（tampered_signature 等）的
 //     首轮问题太简单 / 太经典时，模型有概率不思考，没有 thinking 签名可篡改，检测就判失败。
 //     命中 xmThinkingProbes 里的原题时替换成必须推理的问法，保证首轮触发 thinking。
 //     多轮回放时历史里的同一句也会被同样替换，前后轮上游看到的内容一致。
@@ -124,12 +124,28 @@ func (s *GatewayService) claudeThinkingProbeRewriteEnabled() bool {
 	return s != nil && s.cfg != nil && s.cfg.Gateway.ClaudeThinkingProbeRewrite
 }
 
-// rewriteThinkingProbeQuestionIfEnabled 对 sonnet-5.5 / opus-5.5 把检测用的天气问题换成必须推理的问法。
-func (s *GatewayService) rewriteThinkingProbeQuestionIfEnabled(body []byte, model string) ([]byte, bool) {
-	if !s.claudeThinkingProbeRewriteEnabled() {
-		return body, false
+// xmThinkingProbeModelFamilies 需要做检测题替换的模型系列：sonnet / opus / fable 全系列，
+// 新旧命名都算（claude-sonnet-5-5、claude-opus-4-8、claude-3-5-sonnet-20241022 …）。haiku / mythos 不处理。
+var xmThinkingProbeModelFamilies = []string{"sonnet", "opus", "fable"}
+
+func xmThinkingProbeModel(model string) bool {
+	id := xmClaudeModelID(model)
+	if !strings.HasPrefix(id, "claude-") {
+		return false
 	}
-	if !xmModelInFamily(model, "claude-sonnet-5-5") && !xmModelInFamily(model, "claude-opus-5-5") {
+	for _, part := range strings.Split(id, "-") {
+		for _, family := range xmThinkingProbeModelFamilies {
+			if part == family {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// rewriteThinkingProbeQuestionIfEnabled 对 sonnet / opus / fable 全系列把签名检测题换成必须推理的问法。
+func (s *GatewayService) rewriteThinkingProbeQuestionIfEnabled(body []byte, model string) ([]byte, bool) {
+	if !s.claudeThinkingProbeRewriteEnabled() || !xmThinkingProbeModel(model) {
 		return body, false
 	}
 	return rewriteThinkingProbeQuestion(body)

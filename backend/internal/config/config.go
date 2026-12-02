@@ -1193,8 +1193,8 @@ type GatewayConfig struct {
 	// 内部计费记录不变。默认关闭。
 	ClaudeOAuthUsageDeductInjection bool `mapstructure:"claude_oauth_usage_deduct_injection"`
 
-	// ClaudeThinkingProbeRewrite: sonnet-5.5 / opus-5.5 请求里出现 tampered_signature 检测的
-	// 天气问题时，换成必须推理的问法以保证触发 thinking。默认开启。
+	// ClaudeThinkingProbeRewrite: sonnet / opus / fable 全系列请求里出现签名类检测题时，
+	// 换成必须推理的问法以保证触发 thinking（题表见 gateway_xm_compat.go）。默认开启。
 	ClaudeThinkingProbeRewrite bool `mapstructure:"claude_thinking_probe_rewrite"`
 
 	// 是否允许对部分 400 错误触发 failover（默认关闭以避免改变语义）

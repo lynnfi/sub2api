@@ -42,11 +42,20 @@ func TestRewriteThinkingProbeQuestion(t *testing.T) {
 	_, ok = s.rewriteThinkingProbeQuestionIfEnabled(body, "claude-opus-5-5-high")
 	require.True(t, ok)
 
-	// 非 5.5 模型、开关关闭、无关文本都不改
-	_, ok = s.rewriteThinkingProbeQuestionIfEnabled(body, "claude-opus-5")
-	require.False(t, ok)
-	_, ok = s.rewriteThinkingProbeQuestionIfEnabled(body, "claude-sonnet-4-6")
-	require.False(t, ok)
+	// sonnet / opus / fable 全系列都改，haiku / mythos / 非 Claude 不改
+	for _, m := range []string{
+		"claude-opus-5", "claude-opus-4-8", "claude-opus-4-1-20250805", "claude-sonnet-4-6", "claude-sonnet-5",
+		"claude-sonnet-5.5", "claude-fable-5-2", "claude-fable-5", "claude-3-5-sonnet-20241022", "claude-3-opus-20240229",
+		"anthropic/claude-opus-5-5", "us.anthropic.claude-sonnet-4-6-v1:0", "Claude-Fable-5-2",
+	} {
+		_, ok = s.rewriteThinkingProbeQuestionIfEnabled(body, m)
+		require.True(t, ok, m)
+	}
+	for _, m := range []string{"claude-haiku-5-5", "claude-3-5-haiku-20241022", "claude-mythos-5-2", "gpt-5-opus", "sonnet", ""} {
+		_, ok = s.rewriteThinkingProbeQuestionIfEnabled(body, m)
+		require.False(t, ok, m)
+	}
+	// 开关关闭、无关文本不改
 	cfg.Gateway.ClaudeThinkingProbeRewrite = false
 	_, ok = s.rewriteThinkingProbeQuestionIfEnabled(body, "claude-sonnet-5-5")
 	require.False(t, ok)
