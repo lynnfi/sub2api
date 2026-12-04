@@ -340,6 +340,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 	// 判断是否真的绑定了粘性会话：有 sessionKey 且已经绑定到某个账号
 	hasBoundSession := sessionKey != "" && sessionBoundAccountID > 0
+	if h.xmStrictStickyBegin(c, apiKey, parsedReq, platform) {
+		return
+	}
 
 	if platform == service.PlatformGemini {
 		fs := NewFailoverState(h.maxAccountSwitchesGemini, hasBoundSession)
@@ -688,6 +691,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if err != nil {
 				if failoverClientGone(c) {
 					reqLog.Info("gateway.account_select_aborted_client_disconnected", zap.Error(err))
+					return
+				}
+				if h.xmStrictWriteSelectionError(c, err, streamStarted) {
 					return
 				}
 				if len(fs.FailedAccountIDs) == 0 {
@@ -1075,6 +1081,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
 						return
 					}
+					if h.xmStrictHandleUpstreamFailover(c, account.ID, failoverErr, streamStarted) {
+						return
+					}
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
 					switch action {
 					case FailoverContinue:
@@ -1121,6 +1130,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					submitForwardUsage(result)
 					// 上游已接受并计量本次会话（流中断），会话槽保持既有语义
 					upstreamServedSession = true
+					h.xmStrictConfirm(c, account.ID)
 				}
 				return
 			}
@@ -1160,6 +1170,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			submitForwardUsage(result)
 			// 转发成功，会话槽保持既有空闲超时语义
 			upstreamServedSession = true
+			h.xmStrictConfirm(c, account.ID)
 			return
 		}
 		if !retryWithFallback {

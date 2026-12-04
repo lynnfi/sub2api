@@ -1202,6 +1202,13 @@ type GatewayConfig struct {
 	// 自己种子 key 的 Claude Code 请求；伪装路径、账号测试、用量查询等都要等快照就绪。默认关闭。
 	ClaudeOAuthFingerprintGate bool `mapstructure:"claude_oauth_fingerprint_gate"`
 
+	// ClaudeStrictStickyGroups: 启用 strict 粘性会话的分组 ID，逗号分隔；默认 "*" 表示全部
+	// Claude（Anthropic 平台）分组，"off" 关闭（见 service/gateway_xm_strict_sticky.go）。只作用于 /v1/messages：
+	// 会话只能在本网关从零开始，首轮绑定账号后永不切换，带历史却没有绑定的请求直接 400。
+	ClaudeStrictStickyGroups string `mapstructure:"claude_strict_sticky_groups"`
+	// ClaudeStrictStickyTTL: strict 绑定的滑动过期时间（每次成功请求顺延），决定会话最多能隔多久续上。
+	ClaudeStrictStickyTTL time.Duration `mapstructure:"claude_strict_sticky_ttl"`
+
 	// 是否允许对部分 400 错误触发 failover（默认关闭以避免改变语义）
 	FailoverOn400 bool `mapstructure:"failover_on_400"`
 
@@ -2550,6 +2557,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.claude_oauth_usage_deduct_injection", false)
 	viper.SetDefault("gateway.claude_thinking_probe_rewrite", true)
 	viper.SetDefault("gateway.claude_oauth_fingerprint_gate", false)
+	viper.SetDefault("gateway.claude_strict_sticky_groups", "*")
+	viper.SetDefault("gateway.claude_strict_sticky_ttl", 720*time.Hour)
 	viper.SetDefault("gateway.failover_on_400", false)
 	viper.SetDefault("gateway.max_account_switches", 10)
 	viper.SetDefault("gateway.max_account_switches_gemini", 3)

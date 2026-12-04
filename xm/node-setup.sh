@@ -8,7 +8,7 @@
 #   2. 写 docker-compose.override.yml：容器改跑 /app/bin/sub2api（宿主机目录挂载，
 #      后台"在线更新"替换的二进制在容器重建后仍然保留，不会退回镜像里的旧版本），
 #      并设置 UPDATE_GITHUB_REPO、usage 扣减开关（DEDUCT）、透传开关（PASSTHROUGH）
-#      和 Claude 指纹门控开关（FPGATE）
+#      、Claude 指纹门控开关（FPGATE）和 strict 粘性会话分组（STRICT_GROUPS，默认 "*" 全部 Claude 分组，"3,5" 指定分组，"off" 关闭）
 #   3. docker compose up -d，等健康检查通过
 # 官方 compose 文件不动；之后升级在后台点"在线更新"即可。
 set -euo pipefail
@@ -19,6 +19,7 @@ TAG="${TAG:-}"
 DEDUCT="${DEDUCT:-false}"
 PASSTHROUGH="${PASSTHROUGH:-false}"
 FPGATE="${FPGATE:-false}"
+STRICT_GROUPS="${STRICT_GROUPS:-*}"
 OVERRIDE="$DIR/docker-compose.override.yml"
 MARKER="# managed-by: xm/node-setup.sh"
 
@@ -30,7 +31,7 @@ if [ -f "$OVERRIDE" ] && ! grep -qF "$MARKER" "$OVERRIDE"; then
 	log "$OVERRIDE 已存在且不是本脚本生成的，请手动合并以下内容后重跑（或先移走它）："
 	log "  services.sub2api.command: [\"/app/bin/sub2api\"]"
 	log "  services.sub2api.volumes: [\"./bin:/app/bin\"]"
-	log "  services.sub2api.environment: UPDATE_GITHUB_REPO=$REPO, GATEWAY_CLAUDE_OAUTH_USAGE_DEDUCT_INJECTION=$DEDUCT, GATEWAY_CLAUDE_OAUTH_TRANSPARENT_PASSTHROUGH=$PASSTHROUGH, GATEWAY_CLAUDE_OAUTH_FINGERPRINT_GATE=$FPGATE"
+	log "  services.sub2api.environment: UPDATE_GITHUB_REPO=$REPO, GATEWAY_CLAUDE_OAUTH_USAGE_DEDUCT_INJECTION=$DEDUCT, GATEWAY_CLAUDE_OAUTH_TRANSPARENT_PASSTHROUGH=$PASSTHROUGH, GATEWAY_CLAUDE_OAUTH_FINGERPRINT_GATE=$FPGATE, GATEWAY_CLAUDE_STRICT_STICKY_GROUPS=$STRICT_GROUPS"
 	exit 1
 fi
 
@@ -82,6 +83,7 @@ services:
       - GATEWAY_CLAUDE_OAUTH_USAGE_DEDUCT_INJECTION=$DEDUCT
       - GATEWAY_CLAUDE_OAUTH_TRANSPARENT_PASSTHROUGH=$PASSTHROUGH
       - GATEWAY_CLAUDE_OAUTH_FINGERPRINT_GATE=$FPGATE
+      - GATEWAY_CLAUDE_STRICT_STICKY_GROUPS=$STRICT_GROUPS
 EOF
 
 # 必须强制重建：override 没变时 up -d 不会重启容器，进程仍跑内存里的旧二进制
