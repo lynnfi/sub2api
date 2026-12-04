@@ -45,11 +45,11 @@ func TestXMStrictSessionClaimAndConfirm(t *testing.T) {
 	require.Equal(t, "p:2", cur)
 
 	// 别的账号确认不了
-	ok, err := c.XMStrictConfirmSession(ctx, group, key, 1, 720*time.Hour)
+	ok, err := c.XMStrictConfirmSession(ctx, group, key, nil, 1, 720*time.Hour)
 	require.NoError(t, err)
 	require.False(t, ok)
 
-	ok, err = c.XMStrictConfirmSession(ctx, group, key, 2, 720*time.Hour)
+	ok, err = c.XMStrictConfirmSession(ctx, group, key, nil, 2, 720*time.Hour)
 	require.NoError(t, err)
 	require.True(t, ok)
 	v, _ = c.XMStrictGetSession(ctx, group, key)
@@ -66,7 +66,7 @@ func TestXMStrictSessionClaimAndConfirm(t *testing.T) {
 
 	// 键过期后确认：直接写 confirmed
 	mr.FastForward(2 * time.Hour)
-	ok, err = c.XMStrictConfirmSession(ctx, group, key, 5, 720*time.Hour)
+	ok, err = c.XMStrictConfirmSession(ctx, group, key, nil, 5, 720*time.Hour)
 	require.NoError(t, err)
 	require.True(t, ok)
 	v, _ = c.XMStrictGetSession(ctx, group, key)
@@ -74,5 +74,22 @@ func TestXMStrictSessionClaimAndConfirm(t *testing.T) {
 
 	// 分组隔离
 	v, _ = c.XMStrictGetSession(ctx, group+1, key)
+	require.Empty(t, v)
+
+	// 带种子指纹的确认：指纹 key 一并指向同一账号
+	ok, err = c.XMStrictConfirmSession(ctx, group, "sid:fork-parent", []string{"fx:abc", "fp:abc"}, 7, 720*time.Hour)
+	require.NoError(t, err)
+	require.True(t, ok)
+	v, _ = c.XMStrictGetSession(ctx, group, "fp:abc")
+	require.Equal(t, "c:7", v)
+	v, _ = c.XMStrictGetSession(ctx, group, "fx:abc")
+	require.Equal(t, "c:7", v)
+	require.Equal(t, 720*time.Hour, mr.TTL(buildXMStrictSessionKey(group, "fp:abc")))
+
+	// 会话绑在别的账号上时确认失败，指纹也不登记
+	ok, err = c.XMStrictConfirmSession(ctx, group, "sid:fork-parent", []string{"fp:def"}, 8, 720*time.Hour)
+	require.NoError(t, err)
+	require.False(t, ok)
+	v, _ = c.XMStrictGetSession(ctx, group, "fp:def")
 	require.Empty(t, v)
 }

@@ -42,11 +42,15 @@ end
 return cur
 `)
 
-// ARGV[1] 账号 ID，ARGV[2] TTL 毫秒。键不存在或属于该账号时写成 confirmed。
+// ARGV[1] 账号 ID，ARGV[2] TTL 毫秒。键不存在或属于该账号时写成 confirmed；
+// KEYS[2..]（会话的种子指纹）一并登记到同一账号，供 fork 出来的新 session 找回。
 var xmStrictConfirmScript = redis.NewScript(`
 local cur = redis.call('GET', KEYS[1])
 if cur == false or cur == ('p:' .. ARGV[1]) or cur == ('c:' .. ARGV[1]) then
   redis.call('SET', KEYS[1], 'c:' .. ARGV[1], 'PX', ARGV[2])
+  for i = 2, #KEYS do
+    redis.call('SET', KEYS[i], 'c:' .. ARGV[1], 'PX', ARGV[2])
+  end
   return 1
 end
 return 0
@@ -78,14 +82,19 @@ func (c *gatewayCache) XMStrictClaimSession(ctx context.Context, groupID int64, 
 	return xmStrictClaimScript.Run(ctx, c.rdb, []string{buildXMStrictSessionKey(groupID, key)}, args...).Text()
 }
 
-func (c *gatewayCache) XMStrictConfirmSession(ctx context.Context, groupID int64, key string, accountID int64, ttl time.Duration) (bool, error) {
+func (c *gatewayCache) XMStrictConfirmSession(ctx context.Context, groupID int64, key string, aliasKeys []string, accountID int64, ttl time.Duration) (bool, error) {
 	if c == nil || c.rdb == nil {
 		return false, errors.New("gateway cache unavailable")
 	}
 	if strings.TrimSpace(key) == "" || accountID <= 0 || ttl <= 0 {
 		return false, errors.New("invalid strict session confirm")
 	}
-	n, err := xmStrictConfirmScript.Run(ctx, c.rdb, []string{buildXMStrictSessionKey(groupID, key)},
-		strconv.FormatInt(accountID, 10), ttl.Milliseconds()).Int()
+	keys := []string{buildXMStrictSessionKey(groupID, key)}
+	for _, alias := range aliasKeys {
+		if alias != "" && alias != key {
+			keys = append(keys, buildXMStrictSessionKey(groupID, alias))
+		}
+	}
+	n, err := xmStrictConfirmScript.Run(ctx, c.rdb, keys, strconv.FormatInt(accountID, 10), ttl.Milliseconds()).Int()
 	return n == 1, err
 }

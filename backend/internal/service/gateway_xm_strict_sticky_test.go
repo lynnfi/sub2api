@@ -76,21 +76,14 @@ func TestXMStrictFingerprintLongFirstMessageUsesPrefixAndLength(t *testing.T) {
 	require.NotEqual(t, a, b, "前缀相同但长度不同应区分")
 }
 
-func TestXMStrictSessionKeySources(t *testing.T) {
+func TestXMStrictSessionIDSources(t *testing.T) {
 	sid := "0f9c8a52-1d7e-4a40-9f6b-2a1b3c4d5e6f"
 	body := `{"model":"m","metadata":{"user_id":"user_` + fmt.Sprintf("%064x", 1) + `_account__session_` + sid + `"},"messages":[{"role":"user","content":"hi"}]}`
-	key, src := xmStrictSessionKey(xmStrictParse(t, body), 1, "claude-cli/2.1.0", "")
-	require.Equal(t, "sid:"+sid, key)
-	require.Equal(t, XMStrictSourceSessionID, src)
+	require.Equal(t, sid, xmStrictSessionID(xmStrictParse(t, body), ""))
 
 	plain := xmStrictParse(t, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
-	key, src = xmStrictSessionKey(plain, 1, "x", "hdr-session")
-	require.Equal(t, "sid:hdr-session", key)
-	require.Equal(t, XMStrictSourceSessionID, src)
-
-	key, src = xmStrictSessionKey(plain, 1, "x", "")
-	require.Equal(t, XMStrictSourceFingerprint, src)
-	require.Regexp(t, `^fp:[0-9a-f]+$`, key)
+	require.Equal(t, "hdr-session", xmStrictSessionID(plain, "hdr-session"))
+	require.Empty(t, xmStrictSessionID(plain, ""))
 }
 
 // ===== 历史判断 =====
@@ -198,11 +191,14 @@ func (c *xmStrictCacheMock) XMStrictClaimSession(_ context.Context, groupID int6
 	return cur, nil
 }
 
-func (c *xmStrictCacheMock) XMStrictConfirmSession(_ context.Context, groupID int64, key string, accountID int64, _ time.Duration) (bool, error) {
+func (c *xmStrictCacheMock) XMStrictConfirmSession(_ context.Context, groupID int64, key string, aliasKeys []string, accountID int64, _ time.Duration) (bool, error) {
 	cur, ok := c.m[c.k(groupID, key)]
 	id := strconv.FormatInt(accountID, 10)
 	if !ok || cur == "p:"+id || cur == "c:"+id {
 		c.m[c.k(groupID, key)] = "c:" + id
+		for _, alias := range aliasKeys {
+			c.m[c.k(groupID, alias)] = "c:" + id
+		}
 		return true, nil
 	}
 	return false, nil
@@ -379,7 +375,8 @@ func TestXMStrictFingerprintFreshRequestReroutesFromBrokenAccount(t *testing.T) 
 	accounts := xmStrictAccounts()
 	accounts[0].RateLimitResetAt = &later
 	f := newXMStrictFixture(accounts...)
-	key, _ := xmStrictSessionKey(xmStrictParse(t, xmStrictFPFresh), 9, "ua/1", "")
+	p := xmStrictParse(t, xmStrictFPFresh)
+	key := "fp:" + xmStrictFingerprint(9, "ua/1", p.SystemRaw(), p.MessagesRaw())
 	f.cache.m["0:"+key] = "c:1"
 
 	ctx, err := f.begin(t, xmStrictFPFresh)
@@ -418,4 +415,159 @@ func TestXMStrictFingerprintHistoryNotAdoptedFromLegacy(t *testing.T) {
 	_, err := f.begin(t, `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"more"}]}`)
 	var reject *XMStrictRejectError
 	require.ErrorAs(t, err, &reject)
+}
+
+func TestXMStrictFingerprintClaudeCodeSessionsDifferByPrompt(t *testing.T) {
+	// Claude Code 的第一块是 CLAUDE.md / 日期 system-reminder，同项目当天都一样；真正的问题在后面。
+	mk := func(prompt string) string {
+		return `{"model":"m","system":[{"type":"text","text":"x-anthropic-billing-header: cch=1;"},{"type":"text","text":"You are Claude Code."}],` +
+			`"messages":[{"role":"user","content":[{"type":"text","text":"<system-reminder>claudeMd ... Today's date is 2026-12-04.</system-reminder>"},{"type":"text","text":"` + prompt + `","cache_control":{"type":"ephemeral"}}]}]}`
+	}
+	ua := "claude-cli/2.1.333 (external, cli)"
+	require.NotEqual(t, xmStrictFP(t, 1, ua, mk("修一下登录 bug")), xmStrictFP(t, 1, ua, mk("写个单测")))
+	require.Equal(t, xmStrictFP(t, 1, ua, mk("修一下登录 bug")), xmStrictFP(t, 1, "claude-cli/2.1.400 (external, cli)", mk("修一下登录 bug")))
+}
+
+const (
+	xmStrictForkSID     = "99999999-8888-7777-6666-555555555555"
+	xmStrictParentTurn2 = `{"model":"claude-sonnet-4-6","metadata":{"user_id":"{\"device_id\":\"d\",\"session_id\":\"` + xmStrictSID + `\"}"},"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"more"}]}`
+	xmStrictForkTurn    = `{"model":"claude-sonnet-4-6","metadata":{"user_id":"{\"device_id\":\"d\",\"session_id\":\"` + xmStrictForkSID + `\"}"},"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"try another way"}]}`
+	xmStrictOtherHist   = `{"model":"claude-sonnet-4-6","metadata":{"user_id":"{\"device_id\":\"d\",\"session_id\":\"` + xmStrictForkSID + `\"}"},"messages":[{"role":"user","content":"a different opening"},{"role":"assistant","content":"yo"},{"role":"user","content":"more"}]}`
+)
+
+func TestXMStrictForkedSessionFollowsParentAccount(t *testing.T) {
+	f := newXMStrictFixture(xmStrictAccounts()...)
+	// 原会话绑在账号 2，确认时登记了指纹。
+	f.cache.m["0:sid:"+xmStrictSID] = "c:2"
+	ctx, err := f.begin(t, xmStrictParentTurn2)
+	require.NoError(t, err)
+	f.svc.XMStrictStickyConfirm(ctx, 2)
+
+	// fork 出来的新 session：新 session_id + 原样复制的历史。
+	ctx, err = f.begin(t, xmStrictForkTurn)
+	require.NoError(t, err)
+	require.Equal(t, "c:2", f.cache.m["0:sid:"+xmStrictForkSID])
+	res, err := f.selectAccount(ctx, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), res.Account.ID)
+	require.True(t, XMStrictStickyPinned(ctx))
+
+	// 开场白不同的历史会话：找不到登记，仍然 400。
+	delete(f.cache.m, "0:sid:"+xmStrictForkSID)
+	_, err = f.begin(t, xmStrictOtherHist)
+	var reject *XMStrictRejectError
+	require.ErrorAs(t, err, &reject)
+}
+
+func TestXMStrictForkNotAdoptedAcrossAPIKeys(t *testing.T) {
+	f := newXMStrictFixture(xmStrictAccounts()...)
+	f.cache.m["0:sid:"+xmStrictSID] = "c:2"
+	ctx, err := f.begin(t, xmStrictParentTurn2)
+	require.NoError(t, err)
+	f.svc.XMStrictStickyConfirm(ctx, 2)
+
+	_, err = f.svc.XMStrictStickyBegin(context.Background(), nil, 10, "ua/1", "", xmStrictParse(t, xmStrictForkTurn))
+	var reject *XMStrictRejectError
+	require.ErrorAs(t, err, &reject, "别的 API Key 复制同样的历史不能接管")
+}
+
+// ===== 两级指纹："hello" 这类相同开场白 =====
+
+func xmStrictAnchorsOf(t *testing.T, body string) (string, string) {
+	t.Helper()
+	p := xmStrictParse(t, body)
+	return xmStrictAnchors(9, "ua/1", p.SystemRaw(), p.MessagesRaw())
+}
+
+func TestXMStrictAnchorsSeparateSameOpening(t *testing.T) {
+	turn1 := `{"model":"m","messages":[{"role":"user","content":"hello"}]}`
+	prefill := `{"model":"m","messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"Sure"}]}`
+	convA2 := `{"model":"m","messages":[{"role":"user","content":"hello"},{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"s"},{"type":"text","text":"Hi! How can I help?"}]},{"role":"user","content":"写个排序"}]}`
+	// 第 3 轮：旧轮次的 thinking 被客户端丢掉，assistant 带上 cache_control
+	convA3 := `{"model":"m","messages":[{"role":"user","content":"hello"},{"role":"assistant","content":[{"type":"text","text":"Hi! How can I help?","cache_control":{"type":"ephemeral"}}]},{"role":"user","content":"写个排序"},{"role":"assistant","content":"ok"},{"role":"user","content":"加注释"}]}`
+	convB2 := `{"model":"m","messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"Hello there! What would you like to do?"},{"role":"user","content":"写个排序"}]}`
+	toolC2 := `{"model":"m","messages":[{"role":"user","content":"hello"},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01AAA","name":"x","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01AAA","content":"r"}]}]}`
+	toolD2 := `{"model":"m","messages":[{"role":"user","content":"hello"},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01BBB","name":"x","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01BBB","content":"r"}]}]}`
+
+	o1, x1 := xmStrictAnchorsOf(t, turn1)
+	require.Empty(t, x1, "首轮没有问答")
+	_, xp := xmStrictAnchorsOf(t, prefill)
+	require.Empty(t, xp, "末尾预填不算问答")
+	oA2, xA2 := xmStrictAnchorsOf(t, convA2)
+	oA3, xA3 := xmStrictAnchorsOf(t, convA3)
+	oB2, xB2 := xmStrictAnchorsOf(t, convB2)
+	_, xC := xmStrictAnchorsOf(t, toolC2)
+	_, xD := xmStrictAnchorsOf(t, toolD2)
+	require.Equal(t, o1, oA2)
+	require.Equal(t, o1, oB2, "开场白相同")
+	require.Equal(t, oA2, oA3)
+	require.NotEmpty(t, xA2)
+	require.Equal(t, xA2, xA3, "多轮回放（丢 thinking、加 cache_control）稳定")
+	require.NotEqual(t, xA2, xB2, "相同开场白、不同回复的对话分开")
+	require.NotEqual(t, xC, xD, "tool_use id 区分")
+}
+
+func TestXMStrictHelloConversationsSeparateAfterFirstTurn(t *testing.T) {
+	f := newXMStrictFixture(xmStrictAccounts()...)
+	hello := `{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"}]}`
+	convA := `{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"reply A"},{"role":"user","content":"next"}]}`
+	convB := `{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"reply B"},{"role":"user","content":"next"}]}`
+
+	// 对话 A 首轮：按开场白绑到账号 1。
+	ctx, err := f.begin(t, hello)
+	require.NoError(t, err)
+	res, err := f.selectAccount(ctx, nil)
+	require.NoError(t, err)
+	f.svc.XMStrictStickyConfirm(ctx, res.Account.ID)
+	require.Equal(t, int64(1), res.Account.ID)
+
+	// 对话 A 第 2 轮：首轮问答 key 不存在，从开场白接管。
+	ctx, err = f.begin(t, convA)
+	require.NoError(t, err)
+	res, err = f.selectAccount(ctx, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), res.Account.ID)
+	f.svc.XMStrictStickyConfirm(ctx, 1)
+
+	// 之后开场白绑定被改到账号 2（比如账号 1 坏了，又一个 "hello" 新对话改绑）。
+	p := xmStrictParse(t, hello)
+	f.cache.m["0:fp:"+xmStrictFingerprint(9, "ua/1", p.SystemRaw(), p.MessagesRaw())] = "c:2"
+
+	// 对话 A 后续仍在账号 1（按自己的首轮问答）；对话 B 第 2 轮跟开场白走到账号 2。
+	ctx, err = f.begin(t, convA)
+	require.NoError(t, err)
+	res, err = f.selectAccount(ctx, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), res.Account.ID)
+
+	ctx, err = f.begin(t, convB)
+	require.NoError(t, err)
+	res, err = f.selectAccount(ctx, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), res.Account.ID)
+}
+
+func TestXMStrictForkPrefersExchangeOverOpening(t *testing.T) {
+	f := newXMStrictFixture(xmStrictAccounts()...)
+	mk := func(sid, reply, next string) string {
+		return `{"model":"claude-sonnet-4-6","metadata":{"user_id":"{\"device_id\":\"d\",\"session_id\":\"` + sid + `\"}"},` +
+			`"messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"` + reply + `"},{"role":"user","content":"` + next + `"}]}`
+	}
+	sidA, sidB, fork := "aaaaaaaa-0000-0000-0000-000000000001", "bbbbbbbb-0000-0000-0000-000000000002", "cccccccc-0000-0000-0000-000000000003"
+	// 会话 A（账号 1）、会话 B（账号 2）开场白都是 hello；B 后确认，开场白登记被 B 覆盖成账号 2。
+	f.cache.m["0:sid:"+sidA] = "c:1"
+	f.cache.m["0:sid:"+sidB] = "c:2"
+	ctx, err := f.begin(t, mk(sidA, "reply A", "x"))
+	require.NoError(t, err)
+	f.svc.XMStrictStickyConfirm(ctx, 1)
+	ctx, err = f.begin(t, mk(sidB, "reply B", "x"))
+	require.NoError(t, err)
+	f.svc.XMStrictStickyConfirm(ctx, 2)
+
+	// fork 自 A：按首轮问答找回账号 1，而不是开场白上的账号 2。
+	ctx, err = f.begin(t, mk(fork, "reply A", "another branch"))
+	require.NoError(t, err)
+	res, err := f.selectAccount(ctx, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), res.Account.ID)
 }
