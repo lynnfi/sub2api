@@ -156,7 +156,7 @@ func classifyNoAccountErrorFromGin(
 	if classification.ModelNotFound {
 		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 	}
-	return classification
+	return xmApplyClaudeGateVersionRejection(c, classification)
 }
 
 func classifyOpenAICompatibleNoAccountErrorFromGin(

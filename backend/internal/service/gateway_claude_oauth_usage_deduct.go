@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"strings"
 	"time"
-	"unicode/utf16"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
@@ -19,6 +18,7 @@ import (
 	gocache "github.com/patrickmn/go-cache"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
+	"golang.org/x/sync/singleflight"
 )
 
 // gateway.claude_oauth_usage_deduct_injection：Claude OAuth 伪装路径仍照常注入
@@ -28,19 +28,30 @@ import (
 //
 // 注入量 = count_tokens(伪装后的最小请求体) - count_tokens(客户端原始最小请求体)。
 // 两个最小请求体只保留会被改写的部分（system / tools / tool_choice / 挪进来的
-// 指令消息对）加同一条首句，结果按内容哈希缓存。
+// 指令消息对）加同一条固定首句。注入量只取决于"模型 + 注入配置 + 请求形态"
+// （injectedUsageDeltaKey），每个 key 测一次后缓存 24 小时，过期后下一个请求再测一次，
+// 避免每个新对话都拿 OAuth 账号去调一次上游 count_tokens（真实 Claude Code 不会这样做），
+// 同时能跟上上游分词器 / 注入内容的变化。常见形态只有"带 system / 不带 system"两种，
+// 所以一般每个模型 24 小时内最多测两次。
 // x-anthropic-billing-header 块不算进 messages 的 input_tokens（count_tokens 却会
 // 把它当文本计数，sonnet-4-6 约 30、opus-5-5 约 38 token；2026-12-01 在 188 实测），
 // 所以伪装侧的最小请求体要去掉计费头块。
 
 const (
-	injectedUsageDeductionKey   = "claude_oauth_injected_usage_deduction"
-	injectedUsageCountTimeout   = 15 * time.Second
-	injectedUsageWaitTimeout    = 15 * time.Second
-	injectedUsageProbeTextUnits = 32
+	injectedUsageDeductionKey = "claude_oauth_injected_usage_deduction"
+	injectedUsageCountTimeout = 15 * time.Second
+	injectedUsageWaitTimeout  = 15 * time.Second
+	// injectedUsageCacheTTL 注入量（以及单次 count_tokens 结果）的缓存时长。
+	injectedUsageCacheTTL = 24 * time.Hour
 )
 
-var injectedUsageCountCache = gocache.New(6*time.Hour, 30*time.Minute)
+var injectedUsageCountCache = gocache.New(injectedUsageCacheTTL, 30*time.Minute)
+
+// injectedUsageDeltaCache 按 injectedUsageDeltaKey 缓存的注入量，24 小时过期。
+var (
+	injectedUsageDeltaCache  = gocache.New(injectedUsageCacheTTL, 30*time.Minute)
+	injectedUsageDeltaFlight singleflight.Group
+)
 
 type injectedUsageDeduction struct {
 	done  chan struct{}
@@ -89,33 +100,119 @@ func (s *GatewayService) startInjectedUsageDeduction(
 	if c == nil || len(clientBody) == 0 || len(upstreamBody) == 0 {
 		return
 	}
-	upMin, clMin, err := buildInjectedUsageCountBodies(clientBody, upstreamBody, model)
+	key, err := injectedUsageDeltaKey(clientBody, upstreamBody, model)
 	if err != nil {
 		logger.LegacyPrintf("service.gateway", "[UsageDeduct] skip: %v", err)
 		return
 	}
 	d := &injectedUsageDeduction{done: make(chan struct{}), fold: !bytes.Contains(clientBody, []byte(`"cache_control"`))}
 	c.Set(injectedUsageDeductionKey, d)
+	extra := xmExtraInjectedUsageDeduct(model)
+	if v, ok := injectedUsageDeltaCache.Get(key); ok {
+		d.delta, d.ok = v.(int)+extra, true
+		close(d.done)
+		return
+	}
+	upMin, clMin, err := buildInjectedUsageCountBodies(clientBody, upstreamBody, model)
+	if err != nil {
+		close(d.done)
+		logger.LegacyPrintf("service.gateway", "[UsageDeduct] skip: %v", err)
+		return
+	}
 	countCtx := c.Copy()
 	go func() {
 		defer close(d.done)
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), injectedUsageCountTimeout)
-		defer cancel()
-		count := func(body []byte) (int, error) {
-			return s.countInjectedUsageTokens(cctx, countCtx, account, body, model, token, tokenType, proxyURL, tlsProfile)
-		}
-		up, err := count(upMin)
+		v, err, _ := injectedUsageDeltaFlight.Do(key, func() (any, error) {
+			if v, ok := injectedUsageDeltaCache.Get(key); ok {
+				return v, nil
+			}
+			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), injectedUsageCountTimeout)
+			defer cancel()
+			count := func(body []byte) (int, error) {
+				return s.countInjectedUsageTokens(cctx, countCtx, account, body, model, token, tokenType, proxyURL, tlsProfile)
+			}
+			up, err := count(upMin)
+			if err != nil {
+				return nil, fmt.Errorf("count upstream body: %w", err)
+			}
+			cl, err := count(clMin)
+			if err != nil {
+				return nil, fmt.Errorf("count client body: %w", err)
+			}
+			injectedUsageDeltaCache.Set(key, up-cl, injectedUsageCacheTTL)
+			logger.LegacyPrintf("service.gateway", "[UsageDeduct] model=%s injected delta=%d measured, cached %s (key %s)", model, up-cl, injectedUsageCacheTTL, key[:12])
+			return up - cl, nil
+		})
 		if err != nil {
-			logger.LegacyPrintf("service.gateway", "[UsageDeduct] account=%d count upstream body failed: %v", account.ID, err)
+			logger.LegacyPrintf("service.gateway", "[UsageDeduct] account=%d %v", account.ID, err)
 			return
 		}
-		cl, err := count(clMin)
-		if err != nil {
-			logger.LegacyPrintf("service.gateway", "[UsageDeduct] account=%d count client body failed: %v", account.ID, err)
-			return
-		}
-		d.delta, d.ok = up-cl+xmExtraInjectedUsageDeduct(model), true
+		d.delta, d.ok = v.(int)+extra, true
 	}()
+}
+
+// injectedUsageDeltaKey 注入量的缓存 key：只由"模型 + 注入配置 + 请求形态"决定，与对话内容
+// 无关，同一个 key 24 小时内只用 count_tokens 测一次（不再每个新对话调一次上游）。
+//
+//   - 注入的 system 块（去掉计费头：计费头不计入 input_tokens，且内容随首句变化）；
+//   - 形态 none：客户端没有 system；moved：客户端 system 挪进固定外壳的指令消息对，
+//     外壳是常数、客户端 system 文本两边都有，差值与其内容无关；dropped：客户端 system 以
+//     Claude Code 开头被整体替换，差值取决于被替换的内容，所以把它的哈希也放进 key；
+//   - 工具改名：客户端工具超过 5 个时按工具集动态改名，差值取决于改名前后的名字。
+func injectedUsageDeltaKey(clientBody, upstreamBody []byte, model string) (string, error) {
+	clientMsgs := gjson.GetBytes(clientBody, "messages").Array()
+	upMsgs := gjson.GetBytes(upstreamBody, "messages").Array()
+	injected := len(upMsgs) - len(clientMsgs)
+	if injected < 0 || injected > len(upMsgs) {
+		return "", fmt.Errorf("unexpected message count client=%d upstream=%d", len(clientMsgs), len(upMsgs))
+	}
+	sysOnly, err := stripBillingHeaderSystemBlocks([]byte(`{"system":` + nonEmptyRaw(gjson.GetBytes(upstreamBody, "system").Raw) + `}`))
+	if err != nil {
+		return "", err
+	}
+
+	h := sha256.New()
+	write := func(parts ...string) {
+		for _, p := range parts {
+			_, _ = h.Write([]byte(p))
+			_, _ = h.Write([]byte{0})
+		}
+	}
+	write("v2", model, gjson.GetBytes(sysOnly, "system").Raw)
+	clientSystem := gjson.GetBytes(clientBody, "system")
+	switch {
+	case injected > 0:
+		write("moved")
+	case clientSystem.Exists() && clientSystem.Type != gjson.Null && strings.TrimSpace(clientSystem.String()) != "" && clientSystem.Raw != "[]":
+		write("dropped", clientSystem.Raw)
+	default:
+		write("none")
+	}
+	clientTools := injectedUsageToolNames(clientBody)
+	upTools := injectedUsageToolNames(upstreamBody)
+	if clientTools != upTools {
+		write("tools", clientTools, upTools)
+	}
+	if tc := gjson.GetBytes(upstreamBody, "tool_choice"); tc.Exists() {
+		write("tool_choice", gjson.GetBytes(clientBody, "tool_choice").Raw, tc.Raw)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func injectedUsageToolNames(body []byte) string {
+	var names []string
+	gjson.GetBytes(body, "tools").ForEach(func(_, t gjson.Result) bool {
+		names = append(names, t.Get("name").String())
+		return true
+	})
+	return strings.Join(names, "\x01")
+}
+
+func nonEmptyRaw(raw string) string {
+	if raw == "" {
+		return "null"
+	}
+	return raw
 }
 
 func (s *GatewayService) countInjectedUsageTokens(
@@ -163,12 +260,9 @@ func buildInjectedUsageCountBodies(clientBody, upstreamBody []byte, model string
 	if injected < 0 || injected > len(upMsgs) {
 		return nil, nil, fmt.Errorf("unexpected message count client=%d upstream=%d", len(clientMsgs), len(upMsgs))
 	}
-	probe := injectedUsageProbeText(extractFirstUserText(upstreamBody))
-	if injected > 0 {
-		// 指令消息对在最前面，计费头指纹取自它；首句用客户端自己的首条文本即可。
-		probe = injectedUsageProbeText(extractFirstUserText(clientBody))
-	}
-	probeMsg, _ := json.Marshal(map[string]any{"role": "user", "content": probe})
+	// 首句用固定的 "."：计费头已去掉，首句只是让两个请求体合法，两边相同、做差抵消；
+	// 用固定值才能让同一 injectedUsageDeltaKey 的测量结果与对话内容无关。
+	probeMsg, _ := json.Marshal(map[string]any{"role": "user", "content": "."})
 
 	up := make([][]byte, 0, injected+1)
 	for _, m := range upMsgs[:injected] {
@@ -229,21 +323,6 @@ func minimalCountBody(src []byte, model string, messages []byte) ([]byte, error)
 		}
 	}
 	return sjson.SetRawBytes(out, "messages", messages)
-}
-
-// injectedUsageProbeText 取首句前缀（≥ 计费指纹用到的前 21 个 UTF-16 单元），为空时用 "."。
-func injectedUsageProbeText(first string) string {
-	units := 0
-	for i, r := range first {
-		units += len(utf16.Encode([]rune{r}))
-		if units >= injectedUsageProbeTextUnits {
-			return first[:i+len(string(r))]
-		}
-	}
-	if first == "" {
-		return "."
-	}
-	return first
 }
 
 // applyInjectedUsageDeductionToBody 改写非流式响应体里的 usage（仅影响客户端可见内容）。

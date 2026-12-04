@@ -1825,6 +1825,16 @@ func (s *AccountUsageService) fetchOAuthUsageRaw(ctx context.Context, account *A
 		TLSProfile:  s.tlsFPProfileService.ResolveTLSProfile(account),
 	}
 
+	// 指纹门控打开时只用账号快照（未就绪则不发请求），UA 用 Claude Code 访问 /api/oauth/* 的形态。
+	if snap, err := xmClaudeOutboundIdentityGlobal(account); err != nil {
+		return nil, err
+	} else if snap != nil {
+		fp := snap.toFingerprint()
+		fp.UserAgent = snap.XMClaudeCodeAppUserAgent()
+		opts.Fingerprint = fp
+		return s.usageFetcher.FetchUsageWithOptions(ctx, opts)
+	}
+
 	// 尝试获取缓存的 Fingerprint（包含 User-Agent 等信息）
 	if s.identityCache != nil {
 		if fp, err := s.identityCache.GetFingerprint(ctx, account.ID); err == nil && fp != nil {

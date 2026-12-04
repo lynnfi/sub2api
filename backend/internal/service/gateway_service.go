@@ -991,6 +991,7 @@ func NewGatewayService(
 	if path := strings.TrimSpace(os.Getenv(debugGatewayBodyEnv)); path != "" {
 		svc.initDebugGatewayBodyFile(path)
 	}
+	xmRegisterClaudeFingerprintGate(cfg)
 	return svc
 }
 

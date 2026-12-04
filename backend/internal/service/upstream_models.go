@@ -1108,6 +1108,11 @@ func (s *AccountTestService) buildAnthropicUpstreamModelsRequest(ctx context.Con
 	apiKeyAuthToken := ""
 	betaHeader := ""
 
+	xmSnap, xmErr := XMClaudeOutboundIdentity(s.cfg, account)
+	if xmErr != nil {
+		return nil, newUpstreamModelSyncConfigError("Claude account fingerprint not ready (seed API key has not been used by a real Claude Code client yet)", xmErr)
+	}
+
 	if account.IsOAuth() {
 		accessToken := strings.TrimSpace(account.GetCredential("access_token"))
 		if accessToken == "" && s.claudeTokenProvider != nil {
@@ -1151,6 +1156,7 @@ func (s *AccountTestService) buildAnthropicUpstreamModelsRequest(ctx context.Con
 	for key, value := range claude.DefaultHeaders() {
 		req.Header.Set(key, value)
 	}
+	XMApplyClaudeSnapshotRequestHeaders(req.Header, xmSnap)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("anthropic-version", "2023-06-01")
 	req.Header.Set("anthropic-beta", betaHeader)

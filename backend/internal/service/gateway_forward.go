@@ -230,6 +230,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	// 最低缓存门槛，导致系统级缓存失效）。
 	//
 	// 对于非 Claude Code 的第三方客户端（opencode 等），仍然走完整 mimicry。
+	s.xmMaybeSeedClaudeFingerprint(ctx, c, account, body)
 	var clientUserAgent string
 	if c != nil {
 		clientUserAgent = c.GetHeader("User-Agent")
@@ -265,7 +266,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 
 		normalizeOpts := claudeOAuthNormalizeOptions{}
 		if s.identityService != nil && c != nil {
-			fp, err := s.identityService.GetOrCreateFingerprint(ctx, account.ID, c.Request.Header)
+			fp, err := s.xmResolveOAuthFingerprint(ctx, account, c.Request.Header)
+			if errors.Is(err, ErrXMClaudeFingerprintNotReady) {
+				return nil, err
+			}
 			if err == nil && fp != nil {
 				// metadata 透传开启时跳过 metadata 注入
 				_, mimicMPT, _ := s.settingService.GetGatewayForwardingSettings(ctx)

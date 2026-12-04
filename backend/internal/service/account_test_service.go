@@ -157,6 +157,8 @@ type AccountTestService struct {
 	// grokWSDialer is optional; realtime account tests use the default OpenAI-style
 	// WS dialer when nil (supports proxy + coder/websocket handshake).
 	grokWSDialer openAIWSClientDialer
+	// xmGatewayService 指纹门控打开时 Claude OAuth 账号测试复用网关伪装链路（xm_claude_account_testing.go）。
+	xmGatewayService *GatewayService
 }
 
 func (s *AccountTestService) SetSettingService(settingService *SettingService) {
@@ -524,6 +526,9 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	}
 	if account.Type == AccountTypeServiceAccount {
 		return s.testClaudeVertexServiceAccountConnection(c, ctx, account, testModelID)
+	}
+	if account.IsOAuth() && xmClaudeFingerprintGated(s.cfg, account) {
+		return s.xmTestClaudeOAuthAccountConnection(c, account, testModelID)
 	}
 
 	// Determine authentication method and API URL

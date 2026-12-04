@@ -1197,6 +1197,11 @@ type GatewayConfig struct {
 	// 换成必须推理的问法以保证触发 thinking（题表见 gateway_xm_compat.go）。默认开启。
 	ClaudeThinkingProbeRewrite bool `mapstructure:"claude_thinking_probe_rewrite"`
 
+	// ClaudeOAuthFingerprintGate: Claude OAuth 账号的出站指纹只用"种子 key + 真实 Claude Code
+	// 客户端"采集的账号快照（见 service/xm_claude_fingerprint.go）。未采集到快照的账号只接受
+	// 自己种子 key 的 Claude Code 请求；伪装路径、账号测试、用量查询等都要等快照就绪。默认关闭。
+	ClaudeOAuthFingerprintGate bool `mapstructure:"claude_oauth_fingerprint_gate"`
+
 	// 是否允许对部分 400 错误触发 failover（默认关闭以避免改变语义）
 	FailoverOn400 bool `mapstructure:"failover_on_400"`
 
@@ -2544,6 +2549,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.claude_oauth_transparent_passthrough", false)
 	viper.SetDefault("gateway.claude_oauth_usage_deduct_injection", false)
 	viper.SetDefault("gateway.claude_thinking_probe_rewrite", true)
+	viper.SetDefault("gateway.claude_oauth_fingerprint_gate", false)
 	viper.SetDefault("gateway.failover_on_400", false)
 	viper.SetDefault("gateway.max_account_switches", 10)
 	viper.SetDefault("gateway.max_account_switches_gemini", 3)

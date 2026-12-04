@@ -7,8 +7,9 @@
 | 提交 | 说明 |
 |---|---|
 | `feat(gateway): add gateway.claude_oauth_transparent_passthrough switch` | **OAuth 账号上不建议打开**：2026-12-01 在 188 实测被 Anthropic 以无重置头的 429 拒绝（当时请求头配置可能也有问题）。开关 `GATEWAY_CLAUDE_OAUTH_TRANSPARENT_PASSTHROUGH`（默认 false）。Claude OAuth 账号 + 非 Claude Code 客户端时请求体原样转发（不注入系统提示词/计费块、metadata.user_id、默认字段、工具改名、cache 断点），请求头伪装不变 |
-| `feat(gateway): deduct injected tokens from client-visible usage` | 开关 `GATEWAY_CLAUDE_OAUTH_USAGE_DEDUCT_INJECTION`（默认 false）。OAuth 伪装照常注入、发给 Anthropic 的内容不变；返回给客户端的 usage 扣掉注入量（上游 count_tokens 对伪装/原始两个最小请求体做差，按内容哈希缓存 6h），客户端没带 cache_control 时把网关断点产生的 cache 用量并回 input_tokens。内部计费记录仍按上游真实值。透传开关打开时不生效 |
+| `feat(gateway): deduct injected tokens from client-visible usage` | 开关 `GATEWAY_CLAUDE_OAUTH_USAGE_DEDUCT_INJECTION`（默认 false）。OAuth 伪装照常注入、发给 Anthropic 的内容不变；返回给客户端的 usage 扣掉注入量（上游 count_tokens 对伪装/原始两个最小请求体做差；注入量只取决于"模型 + 注入配置 + 请求形态"（带 / 不带 system 两种常见形态），每种组合测一次后缓存 24 小时，过期后再测一次，不会每个新对话都拿 OAuth 账号调 count_tokens），客户端没带 cache_control 时把网关断点产生的 cache 用量并回 input_tokens。内部计费记录仍按上游真实值。透传开关打开时不生效 |
 | `feat(gateway): opus-5 usage offset and thinking probe rewrite` | 代码在 `gateway_xm_compat.go`。① usage 扣减开着时，opus-5（不含 opus-5.5）再多扣 2 token，对齐 claude_token_baseline 的 21/198/452；② 开关 `GATEWAY_CLAUDE_THINKING_PROBE_REWRITE`（**默认 true**）：sonnet / opus / fable 全系列（新旧命名都算，不含 haiku / mythos）的 user 消息里出现签名类检测题：「请帮我查一下北京今天的天气，好好思考后再决定用哪个工具。」时，换成「有一个城市，该城市的收入在美国排在第二，请帮我查一下这个城市今天的天气，好好思考后再决定用哪个工具。」；「经典棋盘覆盖问题：8x8 棋盘去掉左上角和右下角…」换成去掉 b1/c8/f3/h6 的变体；「请深入思考后回答：为什么天空是蓝色的？」后面追加「去掉氧气颜色是否会变化?」（已是追加后的形式不会重复追加）。题表在 `xmThinkingProbes`，只做精确匹配：先在原始请求字节里找原题前缀（UTF-8 原文 + Python ensure_ascii 的 \uXXXX 形式，零分配），没命中直接返回，命中才逐条消息把原题就地替换；多轮历史里的同一句也一起换 |
+| `feat(gateway): Claude OAuth fingerprint snapshot from seed key` | 代码在 `xm_claude_fingerprint.go`、`xm_claude_seed_key.go`、`xm_claude_account_testing.go`。开关 `GATEWAY_CLAUDE_OAUTH_FINGERPRINT_GATE`（默认 false）。每个 Claude OAuth / setup-token 账号自动配一个种子 key（专属分组 `xm-seed-<账号ID>`，只含该账号，归首个管理员，创建后不变），只有"种子 key + 通过严格校验的真实 Claude Code 对话请求"能采集账号指纹快照（UA、stainless 头、x-app、cc_entrypoint、是否带 session 头，整份保存在 accounts.extra）。device_id 不取种子电脑的：每个账号建种子 key 时随机生成一个自己的，之后不变，同一台电脑给多个账号做种子也不会共用。首次采集自动完成；之后种子 key 的客户端升级了，快照不会自动跟着升，新版本只记为"待升级"，在后台面板里手动升级。开关打开后：未采集的账号只接受自己种子 key 的 CC 请求；采集后 CC 路径、伪装路径、count_tokens、账号测试、模型同步、用量查询、重置额度统一回放快照（用量查询和重置额度的 UA 是 `claude-code/<快照版本>`）；CC 客户端最多可以比快照落后 5 个补丁版本（快照 2.1.333 → 2.1.328 及以上可用，major.minor 更低的一律不行），再旧的返回 400 要求升级。没有 account_uuid 的账号同样改写 device_id。开关关闭时与官方行为一致，但照常建种子 key、照常采集。后台账号菜单"Claude 指纹"看状态、复制种子 key、手动升级、重置。调度候选过滤读的是精简账号副本，快照和种子 key ID 两个键已加进 `repository.filterSchedulerExtra` 白名单（rebase 官方更新时注意别丢） |
 | `feat(update): follow UPDATE_GITHUB_REPO releases with -xm.N revisions` | 后台在线更新从 `UPDATE_GITHUB_REPO` 拉 release；版本比较识别 `-xm.N` 修订号 |
 | `ci: xm-release` | `.github/workflows/xm-release.yml` + `xm/` 下的脚本 |
 
@@ -43,3 +44,12 @@ ssh root@<ip> 'DEDUCT=true bash -s' < xm/node-setup.sh        # 打开 usage 扣
 脚本把二进制放到 `/opt/sub2api/bin`（挂载进容器），写 `docker-compose.override.yml`，官方 compose 文件不动。之后在后台点"在线更新"就会升级到本仓库的最新 release；二进制在宿主机上，容器重建也不会退回旧版本。回退官方版：删除 override 文件后 `docker compose up -d`。
 
 开关是环境变量，改 override 后要 `docker compose up -d sub2api`（restart 不会重新读环境变量）。开启透传时，后台还应关闭会改请求体的功能：请求整流器、Anthropic cache TTL 1h 注入、客户端 dateline 归一化、messages cache_control 改写。
+
+### Claude 指纹门控上线步骤
+
+开关打开的瞬间，所有还没采集到快照的 Claude OAuth 账号只接受自己种子 key 的请求，其他流量都会 503。所以先采集、后开开关：
+
+1. 节点升级到带本补丁的版本（开关保持关闭，行为不变）。
+2. 后台账号列表 → 每个 Claude OAuth 账号的操作菜单 →"Claude 指纹"：首次打开会自动创建种子分组和种子 key。把 key 发给这个账号的使用者，配到他的 Claude Code（VSCode 或 CLI）里正常对话一次，面板变成"指纹已就绪"。
+3. 所有要继续用的账号都就绪后再打开开关：`ssh root@<ip> 'FPGATE=true DEDUCT=true bash -s' < xm/node-setup.sh`（其他开关按节点原值带上），或手动在 override 里加 `GATEWAY_CLAUDE_OAUTH_FINGERPRINT_GATE=true` 后 `docker compose up -d sub2api`。
+4. 种子 key 的使用者升级 Claude Code 后，快照不会自动变，面板里会出现"升级指纹到 x.y.z"按钮。点之前先确认其他使用者的客户端版本：升级后比新快照落后超过 5 个补丁版本的客户端会收到 400。要换使用者/换机器时在面板里"重置指纹"，再用种子 key 采一次。

@@ -1588,6 +1588,11 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		service.UpstreamBillingProbeExtraKey,
 		service.GrokMediaEligibleExtraKey,
 		"grok_billing_snapshot",
+		// xm：Claude 指纹门控（GatewayService.xmClaudeGateAllows）在候选过滤阶段就要判断
+		// "快照是否就绪 / 是不是本账号的种子 key"。裁掉这两个键，开关打开后所有 Claude OAuth
+		// 账号在选号阶段都会被当成未就绪，表现为全部 no available accounts。
+		service.XMClaudeFingerprintExtraKey,
+		service.XMClaudeSeedAPIKeyExtraKey,
 	}
 	filtered := make(map[string]any)
 	for _, key := range keys {

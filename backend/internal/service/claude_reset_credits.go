@@ -105,6 +105,9 @@ func (s *ClaudeResetCreditService) account(ctx context.Context, id int64) (*Acco
 	if a == nil || a.Platform != PlatformAnthropic || a.Type != AccountTypeOAuth {
 		return nil, "", "", infraerrors.BadRequest("CLAUDE_RESET_OAUTH_REQUIRED", "Claude OAuth account required")
 	}
+	if err := s.xmCheckResetFingerprint(a); err != nil {
+		return nil, "", "", err
+	}
 	profile := false
 	for _, scope := range strings.Fields(a.GetCredential("scope")) {
 		if scope == "user:profile" {
@@ -136,13 +139,15 @@ func (s *ClaudeResetCreditService) headers(ctx context.Context, req *http.Reques
 	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
 	req.Header.Set("x-app", "cli")
 	req.Header.Set("User-Agent", "claude-cli/"+s.settings.GetClaudeCodeClientVersion(ctx)+" (external, cli)")
+	s.xmApplyResetSnapshotHeaders(ctx, req)
 }
 
 func (s *ClaudeResetCreditService) query(ctx context.Context, id int64) (*ClaudeResetCredits, error) {
-	_, token, proxy, err := s.account(ctx, id)
+	a, token, proxy, err := s.account(ctx, id)
 	if err != nil {
 		return nil, err
 	}
+	ctx = xmWithClaudeResetAccount(ctx, a)
 	block, err := s.fetchBlock(ctx, token, proxy)
 	if err != nil {
 		return nil, err

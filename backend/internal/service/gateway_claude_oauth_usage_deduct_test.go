@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
@@ -96,10 +97,16 @@ const usageDeductClientBody = `{"model":"claude-sonnet-4-6","max_tokens":64,"str
 func runUsageDeductForward(t *testing.T, enabled, stream bool, usage string) (*usageDeductUpstream, *httptest.ResponseRecorder, *ForwardResult) {
 	t.Helper()
 	injectedUsageCountCache.Flush()
+	injectedUsageDeltaCache.Flush()
 	gin.SetMode(gin.TestMode)
 	upstream := &usageDeductUpstream{stream: stream, usage: usage}
 	svc := newUsageDeductService(upstream, enabled)
-	body := fmt.Sprintf(usageDeductClientBody, fmt.Sprint(stream))
+	rec, result := usageDeductForwardOnce(t, svc, fmt.Sprintf(usageDeductClientBody, fmt.Sprint(stream)))
+	return upstream, rec, result
+}
+
+func usageDeductForwardOnce(t *testing.T, svc *GatewayService, body string) (*httptest.ResponseRecorder, *ForwardResult) {
+	t.Helper()
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
@@ -108,7 +115,30 @@ func runUsageDeductForward(t *testing.T, enabled, stream bool, usage string) (*u
 	require.NoError(t, err)
 	result, err := svc.Forward(context.Background(), c, newAnthropicOAuthAccountForPartialUsageTest(), parsed)
 	require.NoError(t, err)
-	return upstream, rec, result
+	return rec, result
+}
+
+// 同一形态的第二个请求（对话内容、system 内容都不同）直接用缓存的注入量，不再调 count_tokens；
+// 缓存 24 小时过期。
+func TestUsageDeductInjection_ReusesCachedDeltaFor24h(t *testing.T) {
+	upstream, rec, _ := runUsageDeductForward(t, true, false, `{"input_tokens":100000,"output_tokens":1}`)
+	delta := upstream.expectedDelta(t)
+	require.Equal(t, int64(100000-delta), gjson.Get(rec.Body.String(), "usage.input_tokens").Int())
+
+	items := injectedUsageDeltaCache.Items()
+	require.Len(t, items, 1)
+	for _, it := range items {
+		left := time.Until(time.Unix(0, it.Expiration))
+		require.Greater(t, left, 23*time.Hour)
+		require.LessOrEqual(t, left, 24*time.Hour)
+	}
+
+	svc := newUsageDeductService(upstream, true)
+	other := strings.NewReplacer("Be terse.", "Answer in French, keep it short.", "What is the weather in Paris today?", "And in Tokyo?").
+		Replace(fmt.Sprintf(usageDeductClientBody, "false"))
+	rec, _ = usageDeductForwardOnce(t, svc, other)
+	require.Len(t, upstream.countBodies, 2, "同形态请求复用缓存，不再调 count_tokens")
+	require.Equal(t, int64(100000-delta), gjson.Get(rec.Body.String(), "usage.input_tokens").Int())
 }
 
 func TestUsageDeductInjection_DefaultOffLeavesUsage(t *testing.T) {
