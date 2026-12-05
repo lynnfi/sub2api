@@ -340,7 +340,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 	// 判断是否真的绑定了粘性会话：有 sessionKey 且已经绑定到某个账号
 	hasBoundSession := sessionKey != "" && sessionBoundAccountID > 0
-	if h.xmStrictStickyBegin(c, apiKey, parsedReq, platform) {
+	if h.xmStrictStickyBegin(c, apiKey, parsedReq, platform, &body) {
 		return
 	}
 

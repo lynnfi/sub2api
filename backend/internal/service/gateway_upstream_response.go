@@ -947,6 +947,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		}
 
 		dataLineBytes := []byte(dataLine)
+		s.xmStrictObserveSSE(c, account, dataLine)
 		if !sseEventNeedsJSONParse(eventName, dataLineBytes, useNoopDeltaKeepalive, needModelReplace) {
 			// Fast path: the event is forwarded verbatim. Skip the map decode and
 			// only do the cheap observations that still need the raw payload.
@@ -1660,6 +1661,7 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 
 	body = reverseToolNamesIfPresent(c, body)
 	body = applyInjectedUsageDeductionToBody(c, body)
+	s.xmStrictObserveResponseBody(c, account, body)
 
 	// 写入响应
 	c.Data(resp.StatusCode, contentType, body)

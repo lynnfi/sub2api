@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,7 +14,6 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/cespare/xxhash/v2"
-	"github.com/tidwall/gjson"
 )
 
 // xm 分支：strict 粘性会话（gateway.claude_strict_sticky_groups，默认 "*" = 全部 Claude 分组，"off" 关闭）。
@@ -24,15 +22,20 @@ import (
 // 只能在本网关从零开始，首轮选号后永久绑定这个账号：
 //
 //   - 会话 key：metadata.user_id 里的 session_id（或 X-Claude-Code-Session-Id）→ "sid:<id>"；
-//     没有 session_id 的客户端用种子指纹（见 xmStrictAnchors）：首轮用开场白 "fp:<hash>"，
-//     带历史后用首轮问答 "fx:<hash>"（第一次见到时从 fp: 接管）。
-//   - 没有绑定 + 请求不带历史：正常调度，选中后写 pending 绑定；首次上游成功后转 confirmed。
-//   - 没有绑定 + 请求带历史（assistant 轮次、tool_result 等）：400，提示新建 session，不调度。
-//     两个例外，都说明这段历史本来就是在本网关产生的，接管为 confirmed 绑定：
-//     ① 官方 sticky_session: 里有这个 session_id 的旧绑定（开关刚打开时正在进行的会话）；
-//     ② 种子指纹登记过账号（fork / branch 出来的新 session：session_id 是新的，但历史原样
-//        复制自原会话，指纹相同）。带 session_id 的会话每次确认绑定时都会把 fp: / fx: 登记到
-//        同一账号；查找时 fx:（首轮问答，几乎唯一）优先，fp:（开场白）兜底。
+//     没有 session_id 的客户端：不带历史时用开场白 "fp:<hash>"，带历史时用对话谱系 "fx:<lineage>"。
+//   - 对话谱系 lineage = 开场白 + 第一条 assistant 回复（首轮问答，见 gateway_xm_strict_anchor.go）。
+//   - 回复记录（gateway_xm_strict_reply.go）：本网关每生成一条回复，就在 message_stop 转发给客户端
+//     之前把它的指纹记进 "rp:<lineage>"（最近 64 条），把明文前缀记进 "rl:<lineage>"（最近 2 条）；
+//     对话的第一条回复还会登记 "fx:<lineage>" → 服务它的账号。这些只来自上游实际生成的回复，
+//     从不取自客户端发来的历史。
+//   - 不带历史：正常调度，选中后写 pending 绑定；首次上游成功后转 confirmed。
+//   - 带历史（宁可错杀）：历史末尾必须是本网关生成的（xmStrictVerifyTail：最后一条完整指纹命中 /
+//     半截回复与最近回复前缀吻合 / 思考阶段中断时看倒数第二条），否则 400，不论 session_id 是否
+//     已绑定——用户中途切到别的渠道再回来，别处的回复追加在末尾，第一次回来就会被拦。
+//     算不出谱系（第一条 assistant 没有文本也没有工具调用）也是 400。
+//     末尾校验通过、session_id 没有绑定 → fork / branch 出来的会话，接管到谱系登记的账号；
+//     绑定账号与谱系账号不一致也是 400。
+//   - Claude Code 的压缩请求例外：历史清洗成纯文本后放行（gateway_xm_strict_compact.go）。
 //   - 已绑定：只用绑定账号，不 failover。账号短期不可用（≤5 分钟能恢复）回 429 + Retry-After，
 //     长期不可用（限流久、额度用完、停用、删除、移出分组……）回 400 提示新建 session。
 //
@@ -68,9 +71,30 @@ type XMStrictSessionStore interface {
 	// XMStrictClaimSession 键不存在、已等于 value、或当前值在 replaceable 里时写入 value；
 	// 返回操作后的当前值。
 	XMStrictClaimSession(ctx context.Context, groupID int64, key, value string, replaceable []string, ttl time.Duration) (string, error)
-	// XMStrictConfirmSession 键不存在或属于 accountID（pending / confirmed）时写成 confirmed 并刷新 TTL；
-	// 成功时把 aliasKeys（会话的种子指纹）也写成 confirmed 指向同一账号。
-	XMStrictConfirmSession(ctx context.Context, groupID int64, key string, aliasKeys []string, accountID int64, ttl time.Duration) (bool, error)
+	// XMStrictConfirmSession 键不存在或属于 accountID（pending / confirmed）时写成 confirmed 并刷新 TTL。
+	XMStrictConfirmSession(ctx context.Context, groupID int64, key string, accountID int64, ttl time.Duration) (bool, error)
+	// XMStrictLookup 一次往返读出：会话绑定、谱系登记，以及每个记录范围里 fingerprints 的命中与最近两条回复的前缀。
+	XMStrictLookup(ctx context.Context, groupID int64, key, lineage string, scopes []string, fingerprints []string) (XMStrictLookupResult, error)
+	// XMStrictRecordReply 把一条本网关生成的回复记进 rec.Scopes 的每个范围（回复记录保留最近 keep 条，
+	// 前缀保留最近 2 条）。Fingerprint 为空表示临时前缀（客户端已断开、上游还没结束）。
+	XMStrictRecordReply(ctx context.Context, groupID int64, rec XMStrictReplyRecord, ttl time.Duration, keep int) error
+}
+
+// XMStrictLookupResult XMStrictLookup 的结果。
+type XMStrictLookupResult struct {
+	// Binding 会话 key 的绑定值；Lineage 谱系登记值（"c:<accountID>"），都可能为空。
+	Binding string
+	Lineage string
+	// Scopes 与请求的 scopes 一一对应。
+	Scopes []XMStrictScopeResult
+}
+
+// XMStrictScopeResult 一个记录范围（对话谱系，或带 session_id 会话的 "sid:<id>"）的查询结果。
+type XMStrictScopeResult struct {
+	// Hits 与 fingerprints 一一对应。
+	Hits []bool
+	// Prefixes 最近两条回复的前缀，新的在前。
+	Prefixes []XMStrictReplyPrefix
 }
 
 type xmStrictSession struct {
@@ -80,11 +104,18 @@ type xmStrictSession struct {
 	BoundAccountID int64
 	Confirmed      bool
 	HasHistory     bool
-	// AliasKeys 确认绑定时一并登记到同一账号的指纹 key（带 session_id 的会话：fp: + fx:），
-	// 供 fork 出来的新 session 找回。
-	AliasKeys []string
-	// FallbackKeys 带历史却没有绑定时依次查找的指纹 key（fx: 优先，其次 fp:），命中就接管。
-	FallbackKeys []string
+	// Lineage 请求历史的对话谱系（首轮问答哈希），请求不带真实历史时为空。
+	Lineage string
+	// SessionScope 带 session_id 的会话自己的回复记录范围 "sid:<id>"。会话第一条回复被 Esc 打断时
+	// 客户端手里的谱系和我们记录的对不上，已绑定的会话靠它校验。
+	SessionScope string
+	// Compaction Claude Code 压缩请求（历史已清洗）。
+	Compaction bool
+
+	// openingState 开场白哈希的中间状态：截取到对话第一条回复时在它上面续算谱系。
+	openingState xxhash.Digest
+	// capture 截取本请求的上游回复并记录；压缩请求、末尾预填的请求为空。
+	capture *xmStrictReplyCapture
 
 	// pinned：本请求走的是"只用绑定账号"路径，上游错误不 failover。
 	pinned bool
@@ -110,20 +141,21 @@ func XMStrictStickyPinned(ctx context.Context) bool {
 
 // ===== 错误 =====
 
-// XMStrictRejectError 带历史却没有绑定的请求：直接 400，不调度。
+// XMStrictRejectError 带历史、但历史不能证明是本网关产生的请求：直接 400，不调度。
 type XMStrictRejectError struct {
 	Source string
+	Reason string
 }
 
 func (e *XMStrictRejectError) Error() string {
-	return "strict sticky: conversation history without a session binding"
+	return "strict sticky: conversation history not produced on this gateway (" + e.Reason + ")"
 }
 
 func (e *XMStrictRejectError) Status() int { return http.StatusBadRequest }
 
 func (e *XMStrictRejectError) ClientMessage() string {
-	return "该对话不是在本网关从头开始的，无法接续，请创建新的 session 继续。" +
-		"(This conversation did not start on this gateway and cannot be continued here; please start a new session.)"
+	return "该对话的历史不是在本网关产生的，无法接续。请 /clear 新开会话，或者 /compact 压缩当前会话后继续。" +
+		"(This conversation's history was not produced on this gateway; run /clear to start a new session, or /compact to compact it and continue.)"
 }
 
 // XMStrictUnavailableError strict 会话绑定的账号不可用。RetryAfter > 0 为短期（429），否则为长期（400）。
@@ -280,292 +312,154 @@ func xmStrictMetadataSessionID(parsed *ParsedRequest) string {
 	return ""
 }
 
-// xmStrictAnchors 会话的两级种子指纹。要求同一对话从第 1 轮到第 N 轮（以及 fork 出来的副本）
-// 算出同一个值，同时只看请求体里很小的固定片段。
-//
-// opening（L1，"fp:"）——开场白，第 1 轮就能算：
-//   - API Key ID：隔离不同用户。
-//   - UA 产品名（去掉版本号）：客户端升级不影响；区分不同客户端。
-//   - system 前 1KB：日期、环境信息、git 状态这类动态内容一般在提示词末尾；块按 JSON 原始
-//     字符串取，string / 数组两种写法结果一致，cache_control 不参与；跳过计费头块。
-//   - 第一条 user 消息的全部文本块（每块原始 JSON 字符串前 2KB + 长度，最多 16 块）。不能只取
-//     第一块：Claude Code 的第一块是 CLAUDE.md / 日期之类的 system-reminder，同一项目当天的
-//     所有会话都一样，用户真正的问题在后面的块里。图片等非文本块不参与。
-//
-// exchange（L2，"fx:"）——首轮问答 = opening + 第一条 assistant 回复的文本块与 tool_use id
-// （不含 thinking：不少客户端回放历史时会丢掉旧轮次的 thinking）。模型输出几乎不会重复，
-// 所以"hello"这类相同开场白的对话从第 2 轮起就各自分开。只有这条 assistant 后面还有消息
-// （真实的历史轮次，不是末尾预填）时才返回，否则为 ""。
-//
-// 不含 model（对话中途切模型很常见）和 tools（MCP 重连、延迟加载工具都会让工具列表中途变化）。
-func xmStrictAnchors(apiKeyID int64, userAgent string, systemRaw, messagesRaw []byte) (opening, exchange string) {
-	d := xxhash.New()
-	var idBuf [8]byte
-	binary.LittleEndian.PutUint64(idBuf[:], uint64(apiKeyID))
-	_, _ = d.WriteString("xm-strict-fp-v2\x00")
-	_, _ = d.Write(idBuf[:])
-	_, _ = d.WriteString(xmUserAgentProduct(userAgent))
-	_, _ = d.WriteString("\x00")
-
-	budget := xmStrictSystemPrefixBytes
-	writeSys := func(raw string) {
-		if budget <= 0 {
-			return
-		}
-		if len(raw) > budget {
-			raw = raw[:budget]
-		}
-		_, _ = d.WriteString(raw)
-		budget -= len(raw)
-	}
-	sys := gjson.Parse(xmBytesView(systemRaw))
-	switch {
-	case sys.Type == gjson.String:
-		writeSys(sys.Raw)
-	case sys.IsArray():
-		sys.ForEach(func(_, block gjson.Result) bool {
-			text := block.Get("text")
-			if text.Type != gjson.String {
-				return true
-			}
-			if strings.HasPrefix(strings.TrimSpace(text.Str), "x-anthropic-billing-header") {
-				return true
-			}
-			writeSys(text.Raw)
-			return budget > 0
-		})
-	}
-	_, _ = d.WriteString("\x00")
-
-	var lenBuf [8]byte
-	writePart := func(raw string) {
-		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(raw)))
-		_, _ = d.Write(lenBuf[:])
-		if len(raw) > xmStrictFirstBlockBytes {
-			raw = raw[:xmStrictFirstBlockBytes]
-		}
-		_, _ = d.WriteString(raw)
-	}
-	wroteAssistant := false
-	followed := xmStrictWalkOpening(messagesRaw,
-		writePart,
-		func() { opening = strconv.FormatUint(d.Sum64(), 16); _, _ = d.WriteString("\x00assistant\x00") },
-		func(raw string) { writePart(raw); wroteAssistant = true },
-	)
-	if opening == "" {
-		opening = strconv.FormatUint(d.Sum64(), 16)
-	}
-	if followed && wroteAssistant {
-		exchange = strconv.FormatUint(d.Sum64(), 16)
-	}
-	return opening, exchange
-}
-
-// xmStrictWalkOpening 一次遍历：第一条 user 消息的文本块逐个交给 onUser（最多 16 块，字符串
-// content 算一块），结束后调 onUserDone；之后第一条 assistant 消息的文本块 / tool_use id 交给
-// onAssistant。返回这条 assistant 后面是否还有消息。
-func xmStrictWalkOpening(messagesRaw []byte, onUser func(raw string), onUserDone func(), onAssistant func(raw string)) (followed bool) {
-	const (
-		wantUser = iota
-		wantAssistant
-		wantNext
-	)
-	state := wantUser
-	gjson.Parse(xmBytesView(messagesRaw)).ForEach(func(_, msg gjson.Result) bool {
-		switch state {
-		case wantNext:
-			followed = true
-			return false
-		case wantUser:
-			if msg.Get("role").Str != "user" {
-				return true
-			}
-			content := msg.Get("content")
-			if content.Type == gjson.String {
-				onUser(content.Raw)
-			} else {
-				n := 0
-				content.ForEach(func(_, block gjson.Result) bool {
-					if block.Get("type").Str == "text" {
-						onUser(block.Get("text").Raw)
-						n++
-					}
-					return n < xmStrictFirstMaxBlocks
-				})
-			}
-			onUserDone()
-			state = wantAssistant
-		case wantAssistant:
-			if msg.Get("role").Str != "assistant" {
-				return true
-			}
-			content := msg.Get("content")
-			if content.Type == gjson.String {
-				onAssistant(content.Raw)
-			} else {
-				n := 0
-				content.ForEach(func(_, block gjson.Result) bool {
-					switch block.Get("type").Str {
-					case "text":
-						onAssistant(block.Get("text").Raw)
-						n++
-					case "tool_use", "server_tool_use":
-						onAssistant(block.Get("id").Raw)
-						n++
-					}
-					return n < xmStrictFirstMaxBlocks
-				})
-			}
-			state = wantNext
-		}
-		return true
-	})
-	return followed
-}
-
-// xmStrictFingerprint 开场白指纹（L1）。
-func xmStrictFingerprint(apiKeyID int64, userAgent string, systemRaw, messagesRaw []byte) string {
-	opening, _ := xmStrictAnchors(apiKeyID, userAgent, systemRaw, messagesRaw)
-	return opening
-}
-
-func xmUserAgentProduct(ua string) string {
-	ua = strings.TrimSpace(ua)
-	if i := strings.IndexAny(ua, "/ ("); i >= 0 {
-		ua = ua[:i]
-	}
-	return strings.ToLower(ua)
-}
-
-// XMRequestHasHistory 请求是否携带了历史交互：非末尾的 assistant 消息、带 tool_use / thinking 的
-// assistant 消息、或 user 消息里的 tool_result。只有末尾一条纯文本 assistant（预填）不算历史。
-// 只看结构，不看长度：Claude Code 新会话首个请求本身就很大。
-func XMRequestHasHistory(messagesRaw []byte) bool {
-	history := false
-	trailingAssistant := false
-	gjson.Parse(xmBytesView(messagesRaw)).ForEach(func(_, msg gjson.Result) bool {
-		if trailingAssistant {
-			// assistant 后面还有消息：这条 assistant 是真实轮次。
-			history = true
-			return false
-		}
-		content := msg.Get("content")
-		switch msg.Get("role").Str {
-		case "assistant":
-			trailingAssistant = true
-			content.ForEach(func(_, block gjson.Result) bool {
-				switch block.Get("type").Str {
-				case "tool_use", "server_tool_use", "thinking", "redacted_thinking":
-					history = true
-					return false
-				}
-				return true
-			})
-		case "user":
-			content.ForEach(func(_, block gjson.Result) bool {
-				if block.Get("type").Str == "tool_result" {
-					history = true
-					return false
-				}
-				return true
-			})
-		}
-		return !history
-	})
-	return history
-}
-
 // ===== 请求入口 =====
 
-// XMStrictStickyBegin 在选号前调用。未启用时原样返回 ctx；带历史却没有绑定时返回 *XMStrictRejectError；
-// 绑定存储读失败时返回普通 error（handler 回 503，客户端会重试）。
-func (s *GatewayService) XMStrictStickyBegin(ctx context.Context, groupID *int64, apiKeyID int64, userAgent, headerSessionID string, parsed *ParsedRequest) (context.Context, error) {
+// XMStrictStickyBegin 在选号前调用。未启用时原样返回 ctx；历史不能证明是本网关产生的返回
+// *XMStrictRejectError；绑定存储读失败时返回普通 error（handler 回 503，客户端会重试）。
+// 压缩请求返回清洗后的新请求体（否则为 nil）。
+func (s *GatewayService) XMStrictStickyBegin(ctx context.Context, groupID *int64, apiKeyID int64, userAgent, headerSessionID string, parsed *ParsedRequest) (context.Context, []byte, error) {
 	if s == nil || parsed == nil || !xmStrictStickyEnabledForGroup(s.cfg, groupID) {
-		return ctx, nil
+		return ctx, nil, nil
 	}
 	store := s.xmStrictStore()
 	if store == nil {
-		return ctx, nil
+		return ctx, nil, nil
 	}
-	sess := &xmStrictSession{GroupID: derefGroupID(groupID)}
-	opening, exchange := xmStrictAnchors(apiKeyID, userAgent, parsed.SystemRaw(), parsed.MessagesRaw())
-	openingKey, exchangeKey := "fp:"+opening, ""
-	if exchange != "" {
-		exchangeKey = "fx:" + exchange
-	}
-	if sid := xmStrictSessionID(parsed, headerSessionID); sid != "" {
+	ins := xmStrictInspect(apiKeyID, userAgent, parsed.SystemRaw(), parsed.MessagesRaw())
+	sess := &xmStrictSession{GroupID: derefGroupID(groupID), openingState: ins.openingState}
+	sid := xmStrictSessionID(parsed, headerSessionID)
+	if sid != "" {
 		sess.Key, sess.Source = "sid:"+sid, XMStrictSourceSessionID
-		if exchangeKey != "" {
-			sess.AliasKeys = append(sess.AliasKeys, exchangeKey)
-			sess.FallbackKeys = append(sess.FallbackKeys, exchangeKey)
-		}
-		sess.AliasKeys = append(sess.AliasKeys, openingKey)
-		sess.FallbackKeys = append(sess.FallbackKeys, openingKey)
+		sess.SessionScope = "sid:" + sid
 	} else {
 		sess.Source = XMStrictSourceFingerprint
-		if exchangeKey != "" {
-			// 带历史：按首轮问答区分对话，第一次见到时从开场白绑定接管。
-			sess.Key, sess.FallbackKeys = exchangeKey, []string{openingKey}
-		} else {
-			sess.Key = openingKey
-		}
 	}
-	key, source := sess.Key, sess.Source
-	val, err := store.XMStrictGetSession(ctx, sess.GroupID, key)
-	if err != nil {
-		slog.Warn("xm.strict_sticky.lookup_failed", "group_id", sess.GroupID, "key", key, "error", err)
-		return ctx, fmt.Errorf("strict sticky session lookup: %w", err)
-	}
-	sess.BoundAccountID, sess.Confirmed = parseXMStrictValue(val)
-	// sid + confirmed 永远钉住，不需要判断历史；其余情况都要用到。
-	if !(sess.Confirmed && source == XMStrictSourceSessionID) {
-		sess.HasHistory = XMRequestHasHistory(parsed.MessagesRaw())
-	}
-	if sess.BoundAccountID == 0 && sess.HasHistory {
-		if s.xmStrictAdoptLegacyBinding(ctx, store, sess, xmStrictMetadataSessionID(parsed)) ||
-			s.xmStrictAdoptFromFingerprint(ctx, store, sess) {
-			return context.WithValue(ctx, xmStrictSessionCtxKey{}, sess), nil
-		}
+	history := XMRequestHasHistory(parsed.MessagesRaw())
+	reject := func(reason string) (context.Context, []byte, error) {
 		slog.Info("xm.strict_sticky.reject_history",
-			"group_id", sess.GroupID, "key", key, "source", source, "model", parsed.Model)
-		return ctx, &XMStrictRejectError{Source: source}
+			"group_id", sess.GroupID, "key", sess.Key, "source", sess.Source, "reason", reason, "model", parsed.Model)
+		return ctx, nil, &XMStrictRejectError{Source: sess.Source, Reason: reason}
 	}
-	slog.Debug("xm.strict_sticky.begin",
-		"group_id", sess.GroupID, "key", key, "source", source,
-		"bound_account_id", sess.BoundAccountID, "confirmed", sess.Confirmed, "has_history", sess.HasHistory)
-	return context.WithValue(ctx, xmStrictSessionCtxKey{}, sess), nil
-}
 
-// xmStrictAdoptLegacyBinding 带历史、没有 strict 绑定，但官方粘性会话（sticky_session:，TTL 1 小时）
-// 里有这个 session_id 的绑定：说明会话就是在本网关开始的（典型场景是刚升级 / 刚打开开关时正在
-// 进行的 Claude Code 会话），接管成 confirmed 绑定，而不是 400。指纹 key 没有对应的旧绑定。
-func (s *GatewayService) xmStrictAdoptLegacyBinding(ctx context.Context, store XMStrictSessionStore, sess *xmStrictSession, metadataSessionID string) bool {
-	if metadataSessionID == "" || sess.Source != XMStrictSourceSessionID || s.cache == nil {
-		return false
-	}
-	legacyID, err := s.cache.GetSessionAccountID(ctx, sess.GroupID, metadataSessionID)
-	if err != nil || legacyID <= 0 {
-		return false
-	}
-	return s.xmStrictAdopt(ctx, store, sess, legacyID, "legacy_sticky")
-}
-
-// xmStrictAdoptFromFingerprint 带历史、没有绑定，依次查 FallbackKeys（fx: 首轮问答优先，fp: 开场白
-// 兜底），命中就接管到同一账号：
-//   - 带 session_id：fork / branch 出来的新 session，历史原样复制自登记过的原会话；
-//   - 没有 session_id：对话第 2 轮第一次用 fx: 当 key，从第 1 轮的 fp: 绑定接管。
-func (s *GatewayService) xmStrictAdoptFromFingerprint(ctx context.Context, store XMStrictSessionStore, sess *xmStrictSession) bool {
-	for _, fk := range sess.FallbackKeys {
-		val, err := store.XMStrictGetSession(ctx, sess.GroupID, fk)
+	// 压缩请求：清洗历史后按"不带历史"处理。
+	var newBody []byte
+	if history && xmStrictIsCompactionRequest(IsClaudeCodeClient(ctx), ins.lastUserText) {
+		cleaned, err := xmStrictSanitizeCompactionBody(parsed.Body.Bytes())
 		if err != nil {
-			slog.Warn("xm.strict_sticky.fingerprint_lookup_failed", "group_id", sess.GroupID, "fingerprint_key", fk, "error", err)
-			return false
+			return reject("compaction_sanitize_failed")
 		}
-		if accountID, _ := parseXMStrictValue(val); accountID > 0 {
-			return s.xmStrictAdopt(ctx, store, sess, accountID, "fingerprint "+fk[:3])
+		newBody, history, sess.Compaction = cleaned, false, true
+		if sess.Key == "" {
+			sess.Key = "fp:" + ins.opening
 		}
+		slog.Info("xm.strict_sticky.compaction", "group_id", sess.GroupID, "key", sess.Key)
 	}
-	return false
+
+	if !history {
+		if sess.Key == "" {
+			sess.Key = "fp:" + ins.opening
+		}
+		val, err := store.XMStrictGetSession(ctx, sess.GroupID, sess.Key)
+		if err != nil {
+			slog.Warn("xm.strict_sticky.lookup_failed", "group_id", sess.GroupID, "key", sess.Key, "error", err)
+			return ctx, nil, fmt.Errorf("strict sticky session lookup: %w", err)
+		}
+		sess.BoundAccountID, sess.Confirmed = parseXMStrictValue(val)
+		if !sess.Compaction && !ins.endsWithAssistant {
+			// 请求里没有 assistant：截取到的回复就是对话的第一条回复，用来登记谱系。
+			sess.capture = &xmStrictReplyCapture{}
+		}
+		slog.Debug("xm.strict_sticky.begin", "group_id", sess.GroupID, "key", sess.Key, "source", sess.Source,
+			"bound_account_id", sess.BoundAccountID, "confirmed", sess.Confirmed, "compaction", sess.Compaction)
+		return context.WithValue(ctx, xmStrictSessionCtxKey{}, sess), newBody, nil
+	}
+
+	// 带历史：校验历史末尾是本网关生成的。
+	sess.HasHistory = true
+	sess.Lineage = ins.exchange
+	if sess.Key == "" {
+		if ins.exchange == "" {
+			return reject("no_lineage")
+		}
+		sess.Key = "fx:" + ins.exchange
+	}
+	var scopes []string
+	if sess.SessionScope != "" {
+		scopes = append(scopes, sess.SessionScope)
+	}
+	if sess.Lineage != "" {
+		scopes = append(scopes, sess.Lineage)
+	}
+	fps := []string{"", ""}
+	if ins.tip != nil {
+		fps[0] = ins.tip.fingerprint
+	}
+	if ins.prev != nil {
+		fps[1] = ins.prev.fingerprint
+	}
+	res, err := store.XMStrictLookup(ctx, sess.GroupID, sess.Key, sess.Lineage, scopes, fps)
+	if err != nil {
+		slog.Warn("xm.strict_sticky.lookup_failed", "group_id", sess.GroupID, "key", sess.Key, "error", err)
+		return ctx, nil, fmt.Errorf("strict sticky session lookup: %w", err)
+	}
+	verifyScope := func(scope string, allowEmptyFirst bool) (bool, string) {
+		for i, sc := range scopes {
+			if sc != scope || i >= len(res.Scopes) {
+				continue
+			}
+			r := res.Scopes[i]
+			hit := func(j int) bool { return j < len(r.Hits) && r.Hits[j] && fps[j] != "" }
+			return xmStrictVerifyTail(ins.tip, ins.prev, hit(0), hit(1), r.Prefixes, allowEmptyFirst)
+		}
+		return false, "no_records"
+	}
+	lineageAccountID, lineageConfirmed := parseXMStrictValue(res.Lineage)
+	if !lineageConfirmed {
+		lineageAccountID = 0
+	}
+	sess.BoundAccountID, sess.Confirmed = parseXMStrictValue(res.Binding)
+
+	var how string
+	if sess.SessionScope != "" && sess.BoundAccountID > 0 {
+		// 已绑定的会话：先看会话自己的记录（不依赖谱系，第一条回复被打断也能校验），
+		// 再看谱系记录（fork 接管后、本会话还没有新回复时）。
+		ok, why := verifyScope(sess.SessionScope, true)
+		if !ok && sess.Lineage != "" {
+			ok, _ = verifyScope(sess.Lineage, false)
+		}
+		if !ok {
+			return reject(why)
+		}
+		how = why
+	} else {
+		if sess.Lineage == "" {
+			return reject("no_lineage")
+		}
+		ok, why := verifyScope(sess.Lineage, false)
+		if !ok {
+			return reject(why)
+		}
+		how = why
+	}
+	switch {
+	case sess.BoundAccountID > 0:
+		if lineageAccountID > 0 && lineageAccountID != sess.BoundAccountID {
+			return reject("lineage_account_mismatch")
+		}
+	case lineageAccountID > 0:
+		// 没有绑定，但历史是本网关生成的：fork / branch 出来的新 session（无 session_id 时 key 就是谱系本身）。
+		if !s.xmStrictAdopt(ctx, store, sess, lineageAccountID, "lineage") {
+			return reject("adopt_failed")
+		}
+	default:
+		return reject("no_lineage_binding")
+	}
+	if !ins.endsWithAssistant {
+		sess.capture = &xmStrictReplyCapture{}
+	}
+	slog.Debug("xm.strict_sticky.begin", "group_id", sess.GroupID, "key", sess.Key, "source", sess.Source,
+		"bound_account_id", sess.BoundAccountID, "confirmed", sess.Confirmed, "verified_by", how)
+	return context.WithValue(ctx, xmStrictSessionCtxKey{}, sess), nil, nil
 }
 
 // xmStrictAdopt 把会话 key 写成指向 accountID 的 confirmed 绑定（键已存在时以 Redis 里的为准）。
@@ -576,12 +470,12 @@ func (s *GatewayService) xmStrictAdopt(ctx context.Context, store XMStrictSessio
 		slog.Warn("xm.strict_sticky.adopt_failed", "via", via, "group_id", sess.GroupID, "key", sess.Key, "account_id", accountID, "error", err)
 		return false
 	}
-	// 并发请求可能抢先写了别的值，以 Redis 里的为准。
+	// 并发请求可能抢先写了别的值，以 Redis 里的为准，但必须仍是同一账号。
 	sess.BoundAccountID, sess.Confirmed = parseXMStrictValue(cur)
-	if sess.BoundAccountID <= 0 {
+	if sess.BoundAccountID != accountID {
 		return false
 	}
-	slog.Info("xm.strict_sticky.adopt", "via", via, "group_id", sess.GroupID, "key", sess.Key, "account_id", sess.BoundAccountID)
+	slog.Info("xm.strict_sticky.adopt", "via", via, "group_id", sess.GroupID, "key", sess.Key, "account_id", accountID)
 	return true
 }
 
@@ -595,7 +489,7 @@ func (s *GatewayService) XMStrictStickyConfirm(ctx context.Context, accountID in
 	// 上游已经服务完本请求：客户端断开也要把确认写完。
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	ok, err := store.XMStrictConfirmSession(ctx, sess.GroupID, sess.Key, sess.AliasKeys, accountID, xmStrictTTL(s.cfg))
+	ok, err := store.XMStrictConfirmSession(ctx, sess.GroupID, sess.Key, accountID, xmStrictTTL(s.cfg))
 	if err != nil {
 		slog.Warn("xm.strict_sticky.confirm_failed", "group_id", sess.GroupID, "key", sess.Key, "account_id", accountID, "error", err)
 		return

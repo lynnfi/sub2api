@@ -13,12 +13,13 @@ import (
 
 // xm 分支：strict 粘性会话的 handler 钩子（规则见 service/gateway_xm_strict_sticky.go）。
 
-// xmStrictStickyBegin 选号前调用：识别会话、查绑定；带历史却没有绑定时直接 400。返回 true 表示已写响应。
-func (h *GatewayHandler) xmStrictStickyBegin(c *gin.Context, apiKey *service.APIKey, parsedReq *service.ParsedRequest, platform string) bool {
+// xmStrictStickyBegin 选号前调用：识别会话、查绑定、校验历史末尾；历史不能证明是本网关产生的直接 400。
+// Claude Code 压缩请求会把清洗后的请求体写回 parsedReq / *body。返回 true 表示已写响应。
+func (h *GatewayHandler) xmStrictStickyBegin(c *gin.Context, apiKey *service.APIKey, parsedReq *service.ParsedRequest, platform string, body *[]byte) bool {
 	if platform != service.PlatformAnthropic || apiKey == nil {
 		return false
 	}
-	ctx, err := h.gatewayService.XMStrictStickyBegin(c.Request.Context(), apiKey.GroupID, apiKey.ID,
+	ctx, newBody, err := h.gatewayService.XMStrictStickyBegin(c.Request.Context(), apiKey.GroupID, apiKey.ID,
 		c.GetHeader("User-Agent"), service.ClaudeCodeSessionIDFromHeader(c), parsedReq)
 	if err != nil {
 		var reject *service.XMStrictRejectError
@@ -28,6 +29,13 @@ func (h *GatewayHandler) xmStrictStickyBegin(c *gin.Context, apiKey *service.API
 		}
 		h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "Session binding store unavailable, please retry later")
 		return true
+	}
+	if newBody != nil {
+		if err := parsedReq.ReplaceBody(newBody); err != nil {
+			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to rewrite compaction request")
+			return true
+		}
+		*body = parsedReq.Body.Bytes()
 	}
 	c.Request = c.Request.WithContext(ctx)
 	return false

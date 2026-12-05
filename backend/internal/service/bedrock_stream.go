@@ -151,6 +151,7 @@ func (s *GatewayService) handleBedrockStreamingResponse(
 
 			// 确定 SSE event type
 			eventType := gjson.GetBytes(sseData, "type").String()
+			s.xmStrictObserveSSE(c, account, string(sseData))
 
 			// 写入标准 SSE 格式
 			if !clientDisconnected {

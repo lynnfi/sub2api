@@ -429,7 +429,8 @@ func xmRewriteUserIDWithoutAccountUUID(body []byte, accountID int64, clientID, f
 
 // xmResolveOAuthFingerprint 返回本次出站请求要用的账号指纹。
 //
-//	开关关闭：沿用官方 GetOrCreateFingerprint（需要 c 提供请求头，c 为 nil 时返回 nil, nil）。
+//	开关关闭：沿用官方 GetOrCreateFingerprint（需要 c 提供请求头，c 为 nil 时返回 nil, nil），
+//	          外面包一层只接受 claude-cli 的保护（xm_claude_fingerprint_ua_guard.go）。
 //	开关打开 + 快照就绪：返回快照（只读，任何请求都不会改写它）。
 //	开关打开 + 未就绪 + 本账号种子 key 的 CC 请求：返回 nil, nil —— 原样使用真实客户端身份。
 //	其他：ErrXMClaudeFingerprintNotReady。
@@ -438,7 +439,7 @@ func (s *GatewayService) xmResolveOAuthFingerprint(ctx context.Context, account 
 		if s.identityService == nil || clientHeaders == nil {
 			return nil, nil
 		}
-		return s.identityService.GetOrCreateFingerprint(ctx, account.ID, clientHeaders)
+		return s.xmGetOrCreateClaudeCLIFingerprint(ctx, account.ID, clientHeaders)
 	}
 	if snap, ok := XMClaudeFingerprintFromAccount(account); ok {
 		return snap.toFingerprint(), nil

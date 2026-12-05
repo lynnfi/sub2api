@@ -196,9 +196,9 @@ func (s *GatewayService) executeBedrockUpstream(
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
 		var upstreamReq *http.Request
 		if account.IsBedrockAPIKey() {
-			upstreamReq, err = s.buildUpstreamRequestBedrockAPIKey(ctx, body, modelID, region, stream, apiKey)
+			upstreamReq, err = s.buildUpstreamRequestBedrockAPIKey(xmDetachBedrockUpstream(ctx, stream), body, modelID, region, stream, apiKey)
 		} else {
-			upstreamReq, err = s.buildUpstreamRequestBedrock(ctx, body, modelID, region, stream, signer)
+			upstreamReq, err = s.buildUpstreamRequestBedrock(xmDetachBedrockUpstream(ctx, stream), body, modelID, region, stream, signer)
 		}
 		if err != nil {
 			return nil, err
@@ -417,6 +417,7 @@ func (s *GatewayService) handleBedrockNonStreamingResponse(
 	if v := resp.Header.Get("x-amzn-requestid"); v != "" {
 		c.Header("x-request-id", v)
 	}
+	s.xmStrictObserveResponseBody(c, account, body)
 	c.Data(resp.StatusCode, "application/json", body)
 	return usage, nil
 }
