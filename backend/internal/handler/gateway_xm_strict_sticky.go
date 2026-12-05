@@ -13,31 +13,62 @@ import (
 
 // xm 分支：strict 粘性会话的 handler 钩子（规则见 service/gateway_xm_strict_sticky.go）。
 
-// xmStrictStickyBegin 选号前调用：识别会话、查绑定、校验历史末尾；历史不能证明是本网关产生的直接 400。
-// Claude Code 压缩请求会把清洗后的请求体写回 parsedReq / *body。返回 true 表示已写响应。
+// xmStrictStickyBegin 选号前调用：识别会话、查绑定、校验历史末尾；历史不能证明是本网关产生的直接
+// 静默重试：把请求历史清洗成纯文本（去掉 thinking、工具调用转文本）并按新会话发出去。
+// 清洗失败或重试也拒绝时才写 400。Claude Code 压缩请求同样写回 parsedReq / *body。
+// 返回 true 表示已写响应（真正的 400 / 503）。
 func (h *GatewayHandler) xmStrictStickyBegin(c *gin.Context, apiKey *service.APIKey, parsedReq *service.ParsedRequest, platform string, body *[]byte) bool {
 	if platform != service.PlatformAnthropic || apiKey == nil {
 		return false
 	}
 	ctx, newBody, err := h.gatewayService.XMStrictStickyBegin(c.Request.Context(), apiKey.GroupID, apiKey.ID,
 		c.GetHeader("User-Agent"), service.ClaudeCodeSessionIDFromHeader(c), parsedReq)
-	if err != nil {
-		var reject *service.XMStrictRejectError
-		if errors.As(err, &reject) {
-			h.errorResponse(c, reject.Status(), "invalid_request_error", reject.ClientMessage())
-			return true
+	if err == nil {
+		if newBody != nil {
+			if err2 := parsedReq.ReplaceBody(newBody); err2 != nil {
+				h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to rewrite compaction request")
+				return true
+			}
+			*body = parsedReq.Body.Bytes()
 		}
+		c.Request = c.Request.WithContext(ctx)
+		return false
+	}
+	var reject *service.XMStrictRejectError
+	if !errors.As(err, &reject) {
 		h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "Session binding store unavailable, please retry later")
 		return true
 	}
-	if newBody != nil {
-		if err := parsedReq.ReplaceBody(newBody); err != nil {
-			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to rewrite compaction request")
+
+	// 历史不是本网关产生的：静默清洗历史并重试（用户无感知）。
+	// 清洗结果和正常压缩请求一样：去掉 thinking / redacted_thinking，工具调用转文本，
+	// 相邻同角色消息合并，按新会话绑定，下一条消息就能路由到同一账号。
+	cleaned, cleanErr := h.gatewayService.XMStrictSanitizeBody(parsedReq.Body.Bytes())
+	if cleanErr != nil {
+		h.errorResponse(c, reject.Status(), "invalid_request_error", reject.ClientMessage())
+		return true
+	}
+	if err2 := parsedReq.ReplaceBody(cleaned); err2 != nil {
+		h.errorResponse(c, reject.Status(), "invalid_request_error", reject.ClientMessage())
+		return true
+	}
+	*body = cleaned
+	retryCtx := service.XMStrictSetAutoCompact(c.Request.Context())
+	c.Request = c.Request.WithContext(retryCtx)
+	ctx2, newBody2, err2 := h.gatewayService.XMStrictStickyBegin(retryCtx, apiKey.GroupID, apiKey.ID,
+		c.GetHeader("User-Agent"), service.ClaudeCodeSessionIDFromHeader(c), parsedReq)
+	if err2 != nil {
+		h.errorResponse(c, reject.Status(), "invalid_request_error", reject.ClientMessage())
+		return true
+	}
+	if newBody2 != nil {
+		if err3 := parsedReq.ReplaceBody(newBody2); err3 != nil {
+			h.errorResponse(c, reject.Status(), "invalid_request_error", reject.ClientMessage())
 			return true
 		}
 		*body = parsedReq.Body.Bytes()
 	}
-	c.Request = c.Request.WithContext(ctx)
+	c.Request = c.Request.WithContext(ctx2)
 	return false
 }
 

@@ -159,3 +159,8 @@ func xmStrictSanitizeCompactionBody(body []byte) ([]byte, error) {
 	}
 	return sjson.SetRawBytes(body, "messages", raw)
 }
+
+// XMStrictSanitizeBody 对任意请求体执行历史清洗（供 handler 自动重试使用）。
+func (s *GatewayService) XMStrictSanitizeBody(body []byte) ([]byte, error) {
+	return xmStrictSanitizeCompactionBody(body)
+}

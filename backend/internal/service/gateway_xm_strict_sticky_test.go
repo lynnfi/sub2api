@@ -838,3 +838,55 @@ func TestXMStrictForkAdoptedThenRetryBeforeNewReply(t *testing.T) {
 	// 第一次请求上游失败、客户端重试：fork 已绑定但自己还没有回复记录，靠谱系记录校验。
 	f.requireServedBy(t, body, 1)
 }
+
+// ===== 400 后静默压缩重试 =====
+
+func TestXMStrictAutoCompactSilentRetry(t *testing.T) {
+	f := newXMStrictFixture(xmStrictAccounts()...)
+	// 会话带外来历史（在别的渠道聊过）：有 thinking 块和工具调用。
+	foreign := xmStrictBody(xmStrictSID, `[{"role":"user","content":"hi"},`+
+		`{"role":"assistant","content":[{"type":"thinking","thinking":"hmm","signature":"sig"},`+
+		`{"type":"text","text":"Let me read the file."},`+
+		`{"type":"tool_use","id":"toolu_01","name":"Read","input":{"path":"a.go"}}]},`+
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01","content":"package a"},{"type":"text","text":"now what?"}]}]`)
+	_, err := f.begin(t, foreign)
+	var reject *XMStrictRejectError
+	require.ErrorAs(t, err, &reject, "重试前先被拒")
+
+	// handler 的静默重试：清洗 + auto-compact 标记后再走 begin，应作为新会话放行。
+	parsed := xmStrictParse(t, foreign)
+	cleaned, cleanErr := f.svc.XMStrictSanitizeBody(parsed.Body.Bytes())
+	require.NoError(t, cleanErr)
+	require.NotContains(t, string(cleaned), "sig", "thinking 已删")
+	require.NotContains(t, string(cleaned), `"tool_use"`, "tool_use 已转文本")
+	require.Contains(t, string(cleaned), "Let me read the file.", "文本保留")
+	require.Contains(t, string(cleaned), "[tool_use Read]", "工具调用转文本")
+	require.Contains(t, string(cleaned), "[tool_result] package a", "工具结果转文本")
+
+	require.NoError(t, parsed.ReplaceBody(cleaned))
+	retryCtx := XMStrictSetAutoCompact(context.Background())
+	ctx2, _, err := f.svc.XMStrictStickyBegin(retryCtx, nil, 9, "ua/1", "", parsed)
+	require.NoError(t, err, "清洗后按新会话放行")
+	require.NotNil(t, xmStrictSessionFromContext(ctx2))
+	res, err := f.selectAccount(ctx2, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), res.Account.ID)
+	f.svc.XMStrictStickyConfirm(ctx2, res.Account.ID)
+	require.Equal(t, "c:1", f.cache.m["0:sid:"+xmStrictSID], "绑定建立")
+
+	// 下一轮：不带历史的普通请求落到同一账号。
+	f.requireServedBy(t, xmStrictFresh, 1)
+}
+
+func TestXMStrictAutoCompactNotClaudeCodeClient(t *testing.T) {
+	f := newXMStrictFixture(xmStrictAccounts()...)
+	// 普通 API 客户端带外来历史：xmStrictIsCompactionRequest 需要 CC 客户端 + 指令文本，
+	// 但 auto-compact 标记不依赖这些。
+	parsed := xmStrictParse(t, xmStrictBody("", xmStrictTurns(xmStrictJSON("foreign"))))
+	cleaned, err := f.svc.XMStrictSanitizeBody(parsed.Body.Bytes())
+	require.NoError(t, err)
+	require.NoError(t, parsed.ReplaceBody(cleaned))
+	ctx2, _, err := f.svc.XMStrictStickyBegin(XMStrictSetAutoCompact(context.Background()), nil, 9, "ua/1", "", parsed)
+	require.NoError(t, err)
+	require.NotNil(t, xmStrictSessionFromContext(ctx2))
+}

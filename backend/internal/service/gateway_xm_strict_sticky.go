@@ -124,6 +124,19 @@ type xmStrictSession struct {
 }
 
 type xmStrictSessionCtxKey struct{}
+type xmStrictAutoCompactCtxKey struct{}
+
+// XMStrictSetAutoCompact 标记这次请求是因为历史校验失败而自动触发的压缩重试（handler 内部使用）。
+// 有了这个标记，XMStrictStickyBegin 对任意历史请求都执行压缩清洗，不再要求客户端是 Claude Code
+// 或者携带特定的 /compact 指令文本。
+func XMStrictSetAutoCompact(ctx context.Context) context.Context {
+	return context.WithValue(ctx, xmStrictAutoCompactCtxKey{}, true)
+}
+
+func xmStrictIsAutoCompact(ctx context.Context) bool {
+	v, _ := ctx.Value(xmStrictAutoCompactCtxKey{}).(bool)
+	return v
+}
 
 func xmStrictSessionFromContext(ctx context.Context) *xmStrictSession {
 	if ctx == nil {
@@ -343,7 +356,7 @@ func (s *GatewayService) XMStrictStickyBegin(ctx context.Context, groupID *int64
 
 	// 压缩请求：清洗历史后按"不带历史"处理。
 	var newBody []byte
-	if history && xmStrictIsCompactionRequest(IsClaudeCodeClient(ctx), ins.lastUserText) {
+	if history && (xmStrictIsAutoCompact(ctx) || xmStrictIsCompactionRequest(IsClaudeCodeClient(ctx), ins.lastUserText)) {
 		cleaned, err := xmStrictSanitizeCompactionBody(parsed.Body.Bytes())
 		if err != nil {
 			return reject("compaction_sanitize_failed")
