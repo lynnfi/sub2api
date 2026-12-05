@@ -1199,7 +1199,8 @@ type GatewayConfig struct {
 
 	// ClaudeOAuthFingerprintGate: Claude OAuth 账号的出站指纹只用"种子 key + 真实 Claude Code
 	// 客户端"采集的账号快照（见 service/xm_claude_fingerprint.go）。未采集到快照的账号只接受
-	// 自己种子 key 的 Claude Code 请求；伪装路径、账号测试、用量查询等都要等快照就绪。默认关闭。
+	// 自己种子 key 的 Claude Code 请求（对其他流量即不可用）；伪装路径、账号测试、用量查询等都要等
+	// 快照就绪。默认开启，关闭需显式设 false。
 	ClaudeOAuthFingerprintGate bool `mapstructure:"claude_oauth_fingerprint_gate"`
 
 	// ClaudeStrictStickyGroups: 启用 strict 粘性会话的分组 ID，逗号分隔；默认 "*" 表示全部
@@ -2556,7 +2557,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.claude_oauth_transparent_passthrough", false)
 	viper.SetDefault("gateway.claude_oauth_usage_deduct_injection", false)
 	viper.SetDefault("gateway.claude_thinking_probe_rewrite", true)
-	viper.SetDefault("gateway.claude_oauth_fingerprint_gate", false)
+	viper.SetDefault("gateway.claude_oauth_fingerprint_gate", true)
 	viper.SetDefault("gateway.claude_strict_sticky_groups", "*")
 	viper.SetDefault("gateway.claude_strict_sticky_ttl", 720*time.Hour)
 	viper.SetDefault("gateway.failover_on_400", false)

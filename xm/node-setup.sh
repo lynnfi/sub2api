@@ -8,7 +8,7 @@
 #   2. 写 docker-compose.override.yml：容器改跑 /app/bin/sub2api（宿主机目录挂载，
 #      后台"在线更新"替换的二进制在容器重建后仍然保留，不会退回镜像里的旧版本），
 #      并设置 UPDATE_GITHUB_REPO、usage 扣减开关（DEDUCT）、透传开关（PASSTHROUGH）
-#      、Claude 指纹门控开关（FPGATE）和 strict 粘性会话分组（STRICT_GROUPS，默认 "*" 全部 Claude 分组，"3,5" 指定分组，"off" 关闭）
+#      、Claude 指纹门控开关（FPGATE，默认 true，"false" 关闭）和 strict 粘性会话分组（STRICT_GROUPS，默认 "*" 全部 Claude 分组，"3,5" 指定分组，"off" 关闭）
 #   3. docker compose up -d，等健康检查通过
 # 官方 compose 文件不动；之后升级在后台点"在线更新"即可。
 set -euo pipefail
@@ -18,7 +18,7 @@ REPO="${REPO:-lynnfi/sub2api}"
 TAG="${TAG:-}"
 DEDUCT="${DEDUCT:-false}"
 PASSTHROUGH="${PASSTHROUGH:-false}"
-FPGATE="${FPGATE:-false}"
+FPGATE="${FPGATE:-true}"
 STRICT_GROUPS="${STRICT_GROUPS:-*}"
 OVERRIDE="$DIR/docker-compose.override.yml"
 MARKER="# managed-by: xm/node-setup.sh"
